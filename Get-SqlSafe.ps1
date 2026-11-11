@@ -17,11 +17,23 @@
 .PARAMETER SqlInstance
     The SQL Server instance to assess (required with -ConsoleOnly).
 
+.PARAMETER ReportNote
+    Optional one-line report header note. Maximum 150 Unicode code points, including ** markers.
+    Paired **text** is bold. The invoking Windows account is added automatically and is
+    preserved through an alternate Windows credential relaunch. This is not a finding exception.
+
 .PARAMETER AzureDatabase
-    Explicit Azure SQL Database name to collect. Required for AzureSQLDatabase unless AzureAllVisibleDatabases is selected.
+    Azure SQL Database name to collect. Defaults to master when AzureAllVisibleDatabases is not selected.
 
 .PARAMETER AzureAllVisibleDatabases
     Explicitly selects all user databases visible in the logical server master inventory. The visible list can be incomplete.
+
+.PARAMETER AzureUseDeviceAuthentication
+    Use Microsoft device-code sign-in for Azure SQL Database instead of browser-based interactive sign-in.
+    Applies only to Microsoft Entra authentication and only to the current process.
+
+.PARAMETER AzureTenantId
+    Optional expected Microsoft Entra tenant ID for Azure SQL Database sign-in.
 
 .PARAMETER Auth
     Authentication method: Windows (default), SQL, or EntraInteractive when Platform is AzureSQLDatabase.
@@ -53,7 +65,7 @@
 
 .PARAMETER SkipChecks
     Check IDs to skip. Use this for checks that are incompatible with restricted platforms.
-    Example: -SkipChecks 046 skips the orphaned Windows logins check that requires securityadmin-role membership.
+    Use -SkipChecks 046,050,069,072 for the supported limited SQL Server profile. Selected administrative checks require sysadmin.
 
 .PARAMETER AwsRdsCompat
     Backward-compatible equivalent of -Platform AwsRds. This adjusts the permission test, excludes the model database
@@ -72,8 +84,11 @@
     Alias: -LogFile. Independent of -Verbose.
     -Verbose controls console output; -WriteLog controls file output.
 
+.LINK
+    https://sarpedonqualitylab.us/resources/
+
 .NOTES
-    Version:  2026.6
+    Version:  2026.7
     Author:   Andreas Wolter (Sarpedon Quality Lab)
     License:  Sarpedon Community License
     Website:  https://www.SarpedonQualityLab.US/resources
@@ -147,7 +162,11 @@ param(
     [switch]$ConsoleOnly,
     [string]$SqlInstance,
     [string]$AzureDatabase,
+    [string]$ReportNote,
+    [Parameter(DontShow=$true)][string]$InternalReportNoteAuthor,
     [switch]$AzureAllVisibleDatabases,
+    [switch]$AzureUseDeviceAuthentication,
+    [string]$AzureTenantId,
     [ValidateSet('SQLServer','AwsRds','AzureSQLDatabase')]
     [string]$Platform = 'SQLServer',
     [ValidateSet('Windows','SQL','EntraInteractive')]
@@ -165,6 +184,9 @@ param(
     [switch]$WriteLog
 )
 
+$ErrorActionPreference='Stop'
+$script:SqlSafeStage='Startup'
+try {
 # Normalize target selection before compatibility flags, GUI defaults and child-process arguments.
 # The legacy switch selects RDS unless Azure was requested; that conflicting combination
 # is rejected by the existing Azure argument validation below.
@@ -184,9 +206,10 @@ $script:WriteLogEnabled            = [bool]$WriteLog
 $script:LogPath                    = $null
 $script:LogBuffer                  = New-Object System.Collections.Generic.List[string]
 $script:SkipChecks                 = @($SkipChecks)
+$script:CliSkipChecks = @($SkipChecks)
 $script:AwsRdsCompat               = [bool]$AwsRdsCompat
 $script:CreateIndividualDBLevelReports = [bool]$CreateIndividualDBLevelReports
-$script:SecurityAdminRequiredCheckIds = @('046')
+$script:SecurityAdminRequiredCheckIds = @('046','050','069','072')
 $script:AzureAdminRequiredCheckIds = @('003','004','015')
 $script:WindowsCredentialSpecified = $PSBoundParameters.ContainsKey('WindowsCredential')
 if (-not [string]::IsNullOrWhiteSpace($SqlInstance) -or $script:WindowsCredentialSpecified) { $ConsoleOnly = $true }
@@ -247,14 +270,15 @@ function Start-SqlSafeLogFile {
         $header = @(
             '================================================================================'
             'Get-SqlSafe Community Edition execution log'
+            'Website: https://sarpedonqualitylab.us/resources/'
             ('Started: {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
             '================================================================================'
         )
         foreach ($line in $header) {
-            Add-Content -Path $script:LogPath -Value $line -Encoding UTF8
+            Add-Content -Path $script:LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
         }
         foreach ($line in $script:LogBuffer) {
-            Add-Content -Path $script:LogPath -Value $line -Encoding UTF8
+            Add-Content -Path $script:LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
         }
         $script:LogBuffer.Clear()
         Write-Log ("Logging to: {0}" -f $script:LogPath) -Color Cyan -AlwaysShow
@@ -266,13 +290,15 @@ function Start-SqlSafeLogFile {
 }
 
 function Set-SqlSafeExitCode {
-    param([int]$ExitCode = 1)
-    $script:SqlSafeExitCode = $ExitCode
-    if ($ExitCode -ne 0) {
+    param([int]$ExitCode=1)
+    $script:SqlSafeExitCode=$ExitCode
+    $global:LASTEXITCODE=$ExitCode
+    [Environment]::ExitCode=$ExitCode
+    if($ExitCode -ne 0){
         Write-Log ("Execution stopped with exit code {0}." -f $ExitCode) -AlwaysShow
+        Write-AbortEntry
+        exit $ExitCode
     }
-    if ($Host.Name -like '*ISE*') { return }
-    $host.SetShouldExit($ExitCode)
 }
 
 function Write-LogValue {
@@ -305,10 +331,529 @@ function Stop-SqlSafeRun {
 }
 
 
+function New-SqlSafeRunState {
+    [pscustomobject]@{SqlFailures=[Collections.Generic.List[object]]::new();PublicationFailures=[Collections.Generic.List[object]]::new();PublishedArtifacts=[Collections.Generic.List[string]]::new();CoverageGaps=[Collections.Generic.List[object]]::new();SourceVersion='2026.7'}
+}
+
+function Get-SqlSafeRunExitCode {
+    param([Parameter(Mandatory=$true)]$State)
+    if($State.SqlFailures.Count -and $State.PublicationFailures.Count){return 5}
+    if($State.SqlFailures.Count){return 3}
+    if($State.PublicationFailures.Count){return 4}
+    return 0
+}
+
+function Get-SqlSafeEvidenceResult {
+    param([string]$CheckId,[AllowEmptyCollection()][object[]]$Rows,[bool]$Complete,[hashtable]$RecommendationLookup,[string]$Reason)
+    $outcome=if($Rows.Count){Get-CheckOutcome -CheckId $CheckId -Rows $Rows -RecommendationLookup $RecommendationLookup}elseif($Complete){'PASS'}else{'INFO'}
+    [pscustomobject]@{Outcome=$outcome;Rows=$Rows;CoverageComplete=$Complete;DisplayStatus=$(if($Complete){'Assessed'}elseif($Rows.Count){'Partially assessed'}else{'Not assessed'});Explanation=$Reason}
+}
+
+function Get-SqlSafeRequiredCapabilities {
+    param([string[]]$CheckIds)
+    $requirements=foreach($id in $CheckIds){
+        switch($id){
+            {$_ -in @('006','008','010','011','015','026','027','079','129','155')} {'SecurityDefinition'}
+            {$_ -in @('003','004','113','129','130','155')} {'Connections'}
+            {$_ -in @('028','031','113','123','129','130','155')} {'DatabaseInventory'}
+            '046' {'WindowsLoginValidation'}
+            {$_ -in @('050','069')} {'RegistryRead'}
+            '059' {'AuditCatalog'}
+            {$_ -in @('010','026')} {'Services'}
+            '800' {'Connections';'Services';'DatabaseInventory'}
+            '802' {'Connections'}
+        }
+    }
+    @($requirements | Select-Object -Unique)
+}
+
+function Get-SqlSafeCheckCapability {
+    param([string]$CheckId,[hashtable]$Capabilities,[string]$Platform='SQLServer')
+    if($Platform -eq 'SQLServer' -and $CheckId -in @('046','050','069','072') -and [string]$Capabilities.Sysadmin -ne '1'){
+        return [pscustomobject]@{Sufficient=$false;Missing=@('sysadmin');Explanation='Not assessed. sysadmin membership is required for this selected check.'}
+    }
+    $required=@(Get-SqlSafeRequiredCapabilities @($CheckId))
+    $missing=@($required | Where-Object {-not $Capabilities.ContainsKey($_) -or [string]$Capabilities[$_] -ne '1'})
+    [pscustomobject]@{Sufficient=($missing.Count -eq 0);Missing=$missing;Explanation=$(if($missing.Count){'Not assessed. Required capability not confirmed: '+($missing -join ', ')+'.'}else{''})}
+}
+
+function Invoke-SqlSafeReadRows {
+    param($Connection,[string]$Sql,[int]$Timeout=30,[hashtable]$Parameters=@{})
+    $command=$Connection.CreateCommand();$command.CommandText=$Sql;$command.CommandTimeout=$Timeout
+    foreach($key in $Parameters.Keys){$parameter=$command.Parameters.Add('@'+$key,[Data.SqlDbType]::NVarChar,128);$parameter.Value=[string]$Parameters[$key]}
+    $reader=$null;$rows=[Collections.Generic.List[object]]::new()
+    try{
+        $reader=$command.ExecuteReader()
+        do{
+            while($reader.Read()){
+                $row=[ordered]@{}
+                for($i=0;$i -lt $reader.FieldCount;$i++){$value=$reader.GetValue($i);$row[$reader.GetName($i)]=if($value -is [DBNull]){$null}else{$value}}
+                $rows.Add([pscustomobject]$row)
+            }
+        }while($reader.NextResult())
+        [pscustomobject]@{Rows=[object[]]$rows.ToArray();Succeeded=$true;Error=$null}
+    }catch{[pscustomobject]@{Rows=[object[]]$rows.ToArray();Succeeded=$false;Error=$_.Exception}}
+    finally{if($reader){$reader.Dispose()};$command.Dispose()}
+}
+
+function Get-SqlSafePermissionProfile {
+    param([hashtable]$Capabilities,[string[]]$SkipCheckIds=@(),[string]$Platform='SQLServer')
+    $rows=@()
+    $administrative=@('046','050','069','072'|Where-Object {$_ -notin $SkipCheckIds})
+    if($Platform -eq 'AwsRds'){
+        # RDS retains its selected-operation capability model, including registry reads.
+        $mapping=[ordered]@{}
+        $active=@($Catalog|ForEach-Object {[string]$_.'Check ID'}|Where-Object {$_ -notin $SkipCheckIds -and $_ -ne '046'})
+        $needed=@(Get-SqlSafeRequiredCapabilities $active)
+        if('SecurityDefinition' -in $needed){$mapping['Security metadata visibility']='SecurityDefinition'}
+        if('Connections' -in $needed){$mapping[$(if([int]$Capabilities.MajorVersion -ge 16){'VIEW SERVER PERFORMANCE STATE'}else{'VIEW SERVER STATE'})]='Connections'}
+        if('Services' -in $needed){$mapping[$(if([int]$Capabilities.MajorVersion -ge 16){'VIEW SERVER SECURITY STATE'}else{'VIEW SERVER STATE'})]=$(if([int]$Capabilities.MajorVersion -ge 16){'Services'}else{'LegacyState'})}
+        if('DatabaseInventory' -in $needed){$mapping['VIEW ANY DATABASE']='DatabaseInventory'}
+        if('AuditCatalog' -in $needed){$mapping['Audit metadata visibility']='AuditCatalog'}
+        if('RegistryRead' -in $needed){$mapping['Registry access']='RegistryRead'}
+    }
+    elseif($administrative.Count){$mapping=[ordered]@{sysadmin='Sysadmin'}}
+    elseif([int]$Capabilities.MajorVersion -ge 16){
+        $mapping=[ordered]@{'VIEW ANY SECURITY DEFINITION'='NarrowSecurityDefinition';'VIEW SERVER SECURITY STATE'='SecurityState';'VIEW SERVER PERFORMANCE STATE'='PerformanceState';'VIEW ANY DATABASE'='DatabaseInventory';'CONNECT ANY DATABASE'='ConnectAnyDatabase'}
+    }else{
+        $mapping=[ordered]@{'VIEW ANY DEFINITION'='FullDefinition';'VIEW SERVER STATE'='LegacyState';'VIEW ANY DATABASE'='DatabaseInventory'}
+        if([int]$Capabilities.MajorVersion -ge 12){$mapping['CONNECT ANY DATABASE']='ConnectAnyDatabase'}
+    }
+    foreach($name in $mapping.Keys){
+        $value=$Capabilities[$mapping[$name]]
+        $status=if([string]$value -in @('1','True')){'Yes'}elseif([string]$value -in @('0','False')){'No'}else{'Unknown'}
+        $rows+=[pscustomobject]@{RoleOrPermission=$name;CheckStatus=$status}
+    }
+    [pscustomobject]@{ExecutionLogin=$Capabilities.ExecutionLogin;SqlServerVersion=$Capabilities.ProductVersion;ProductVersion=$Capabilities.ProductVersion;MajorVersion=$Capabilities.MajorVersion;Rows=$rows;InsufficientRows=@($rows|Where-Object CheckStatus -ne 'Yes');HasInsufficientAccess=(@($rows|Where-Object CheckStatus -ne 'Yes').Count -gt 0);Notes=''}
+}
+
+function Set-SqlSafeExclusiveOptionsPanels {
+    param([object[]]$Expanders)
+    foreach($expander in $Expanders){
+        if($expander.Resources.Contains('SqlSafeExclusiveOptions')){continue}
+        $expander.Resources['SqlSafeExclusiveOptions']=$Expanders
+        $expander.Add_Expanded({param($sender,$eventArgs)
+            if($eventArgs.OriginalSource -ne $sender){return}
+            foreach($other in $sender.Resources['SqlSafeExclusiveOptions']){if($other -ne $sender){$other.IsExpanded=$false}}
+        })
+    }
+}
+
+function Test-SqlSafeSummaryEligible {
+    param($Item)
+    if($Item.PSObject.Properties['IsSkipped'] -and $Item.IsSkipped){return $false}
+    if($Item.PSObject.Properties['IsNotAssessed'] -and $Item.IsNotAssessed){return $false}
+    if($Item.PSObject.Properties['IsNotEvaluated'] -and $Item.IsNotEvaluated){return $false}
+    if($Item.PSObject.Properties['DisplayStatus'] -and $Item.DisplayStatus -in @('Skipped','Not checked','Not assessed','Not evaluated','Not Run','Execution Failed','Evidence Missing')){return $false}
+    return $true
+}
+
+function Get-SqlSafeServerCapabilities {
+    param($Connection,[switch]$AllowInconclusive)
+    $identity=Invoke-SqlSafeReadRows -Connection $Connection -Sql @"
+SELECT CONVERT(int,PARSENAME(CONVERT(varchar(50),SERVERPROPERTY('ProductVersion')),4)) AS MajorVersion,
+ORIGINAL_LOGIN() AS ExecutionLogin,CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion')) AS ProductVersion,
+IS_SRVROLEMEMBER('sysadmin') AS Sysadmin;
+"@
+    if(-not $identity.Succeeded -or $identity.Rows.Count -ne 1){if($AllowInconclusive){return @{MajorVersion=0;ExecutionLogin='Unknown';ProductVersion='Unknown';Sysadmin=$null;ProbeInconclusive=$true}};throw 'Required server identity probe failed.'}
+    $caps=@{};foreach($property in $identity.Rows[0].PSObject.Properties){$caps[$property.Name]=$property.Value}
+    $major=[int]$caps.MajorVersion
+    $modern=if($major -ge 16){"HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY SECURITY DEFINITION')"}else{'CONVERT(int,0)'}
+    $performance=if($major -ge 16){"HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER PERFORMANCE STATE')"}else{'CONVERT(int,0)'}
+    $security=if($major -ge 16){"HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER SECURITY STATE')"}else{'CONVERT(int,0)'}
+    $connect=if($major -ge 12){"HAS_PERMS_BY_NAME(NULL,NULL,'CONNECT ANY DATABASE')"}else{'CONVERT(int,NULL)'}
+    $sql=@"
+SELECT HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION') AS FullDefinition,
+$modern AS NarrowSecurityDefinition,
+CASE WHEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION')=1 OR $modern=1 THEN 1 ELSE 0 END AS SecurityDefinition,
+HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE') AS DatabaseInventory,
+$connect AS ConnectAnyDatabase,
+CASE WHEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION')=1 OR $modern=1 OR HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY SERVER AUDIT')=1 THEN 1 ELSE 0 END AS AuditCatalog,
+CASE WHEN IS_SRVROLEMEMBER('sysadmin')=1 OR HAS_PERMS_BY_NAME('sys.xp_instance_regread','OBJECT','EXECUTE')=1 THEN 1 ELSE 0 END AS RegistryRead,
+CASE WHEN IS_SRVROLEMEMBER('sysadmin')=1 OR (IS_SRVROLEMEMBER('securityadmin')=1 AND HAS_PERMS_BY_NAME('sys.sp_validatelogins','OBJECT','EXECUTE')=1) THEN 1 ELSE 0 END AS WindowsLoginValidation,
+HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER STATE') AS LegacyState,
+$performance AS PerformanceState,$security AS SecurityState;
+"@
+    $result=Invoke-SqlSafeReadRows -Connection $Connection -Sql $sql
+    if(-not $result.Succeeded -or $result.Rows.Count -ne 1){if($AllowInconclusive){$caps.ProbeInconclusive=$true;return $caps};throw 'Required server capability probe failed.'}
+    foreach($property in $result.Rows[0].PSObject.Properties){$caps[$property.Name]=$property.Value}
+    # Covering permissions establish the same effective access as their narrower grants.
+    if([string]$caps.FullDefinition -eq '1'){$caps.SecurityDefinition=1;$caps.NarrowSecurityDefinition=1}
+    if([string]$caps.LegacyState -eq '1'){$caps.PerformanceState=1;$caps.SecurityState=1}
+    $caps.Connections=if($major -ge 16){$caps.PerformanceState}else{$caps.LegacyState}
+    $caps.Services=if($major -ge 16){$caps.SecurityState}else{$caps.LegacyState}
+    $caps.AuditRuntime=$caps.Services
+    return $caps
+}
+
+function Get-SqlSafeSessionInitialization { 'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SET NOCOUNT ON;' }
+
+function Resolve-SqlSafeErrorLogRegistryRows {
+    param($Connection,[object[]]$Rows)
+    $setting=@($Rows|Where-Object {$_.PSObject.Properties['Check ID'] -and $_.'Check ID' -eq '050' -and $_.RegistryReadStatus -eq 'Unknown'})
+    if($setting.Count -ne 1){return $Rows}
+    # A return code from xp_instance_regread does not establish that a value is absent.
+    # Enumerate the visible key completely; require another value to prove visibility.
+    $enumeration=Invoke-SqlSafeReadRows $Connection "EXEC master.dbo.xp_instance_regenumvalues N'HKEY_LOCAL_MACHINE', N'Software\Microsoft\MSSQLServer\MSSQLServer';" 30
+    $values=@($enumeration.Rows|Where-Object {$_.PSObject.Properties['Value']})
+    if($enumeration.Succeeded -and $values.Count -gt 0 -and @($values|Where-Object {[string]$_.Value -eq 'NumErrorLogs'}).Count -eq 0){
+        $setting[0].NumberOfErrorLogs=7
+        $setting[0].RegistryReadStatus='Absent setting'
+        $setting[0].ErrorLogConfigurationSource='Not set. Using default. Absence confirmed by registry enumeration.'
+        $setting[0].RegistryReadError=$null
+        return @($Rows|Where-Object {-not ($_.PSObject.Properties['Evidence Check ID'] -and $_.'Evidence Check ID' -eq '050')})
+    }
+    return $Rows
+}
+
+function Get-SqlSafeCollectionCoverage {
+    param([string]$CheckId,[object[]]$EvidenceRows,[string]$DatabaseName)
+    $evidence=@($EvidenceRows | Where-Object {(Normalize-CheckId $_.'Evidence Check ID') -eq $CheckId -and (-not $DatabaseName -or [string]$_.DatabaseName -ceq $DatabaseName -or $null -eq $_.DatabaseName)})
+    if($DatabaseName){$evidence=@($evidence|Where-Object {-not ($_.PSObject.Properties['InventoryGap'] -and $_.InventoryGap)})}
+    $gaps=@($evidence | Where-Object {$_.AssessmentStatus -ne 'Assessed' -or ($_.PSObject.Properties['CoverageComplete'] -and -not $_.CoverageComplete)})
+    $details=@($gaps | ForEach-Object {$(if($_.PSObject.Properties['Details']){[string]$_.Details}else{'Collection or visibility was not complete.'})} | Select-Object -Unique)
+    [pscustomobject]@{Complete=($evidence.Count -gt 0 -and $gaps.Count -eq 0);HasEvidence=($evidence.Count -gt 0);Explanation=($details -join ' ')}
+}
+
+function Publish-SqlSafeHtml {
+    param([Parameter(Mandatory=$true)][string]$Path,[AllowEmptyString()][string]$Html,[Parameter(Mandatory=$true)]$State)
+    $temp=$null
+    try{
+        $absolute=[IO.Path]::GetFullPath($Path)
+        if($absolute.Length -gt 240){throw 'Required report path exceeds the supported Windows PowerShell path budget. Use a shorter working directory.'}
+        $directory=[IO.Path]::GetDirectoryName($absolute);[void][IO.Directory]::CreateDirectory($directory)
+        $temp=Join-Path $directory ('.sqlsafe-'+[guid]::NewGuid().ToString('N')+'.tmp')
+        [IO.File]::WriteAllText($temp,$Html,[Text.UTF8Encoding]::new($true))
+        Move-Item -LiteralPath $temp -Destination $absolute -Force -ErrorAction Stop
+        $temp=$null;$State.PublishedArtifacts.Add($absolute)
+        return $true
+    }catch{
+        $State.PublicationFailures.Add([pscustomobject]@{Path=$Path;Message=$_.Exception.Message})
+        Write-Warning ('Required artifact publication failed: '+$Path+'. '+$_.Exception.Message)
+        return $false
+    }finally{if($temp -and [IO.File]::Exists($temp)){[IO.File]::Delete($temp)}}
+}
+
+function Complete-SqlSafeRun {
+    param($State)
+    $code=Get-SqlSafeRunExitCode $State
+    $global:SqlSafeLastRun=[pscustomobject]@{Version='2026.7';ExitCode=$code;SqlExecutionFailed=($State.SqlFailures.Count -gt 0);PublicationFailed=($State.PublicationFailures.Count -gt 0);SqlFailures=[object[]]$State.SqlFailures.ToArray();PublicationFailures=[object[]]$State.PublicationFailures.ToArray();CoverageGaps=[object[]]$State.CoverageGaps.ToArray();PublishedArtifacts=[string[]]$State.PublishedArtifacts.ToArray();UTC=[datetime]::UtcNow.ToString('o')}
+    Write-Log ('Assessment status: ExitCode={0}; SQL failures={1}; publication failures={2}; coverage gaps={3}; published artifacts={4}.' -f $code,$State.SqlFailures.Count,$State.PublicationFailures.Count,$State.CoverageGaps.Count,$State.PublishedArtifacts.Count) -AlwaysShow
+    Set-SqlSafeExitCode $code
+}
+
+function Test-SqlSafeReportNote {
+    param([AllowNull()][string]$Note)
+    $count=0
+    for($i=0;$i -lt $Note.Length;$i++){
+        $c=$Note[$i];$code=[int]$c
+        if([char]::IsControl($c) -or $code -in @(0x2028,0x2029,0x061C,0x200E,0x200F) -or ($code -ge 0x202A -and $code -le 0x202E) -or ($code -ge 0x2066 -and $code -le 0x2069)){
+            return [pscustomobject]@{Valid=$false;CodePoints=$count;Message='Report note must be one line without control, line-separator or bidirectional control characters.'}
+        }
+        if([char]::IsHighSurrogate($c)){
+            if($i+1 -ge $Note.Length -or -not [char]::IsLowSurrogate($Note[$i+1])){return [pscustomobject]@{Valid=$false;CodePoints=$count;Message='Report note contains invalid Unicode.'}}
+            $i++
+        }elseif([char]::IsLowSurrogate($c)){return [pscustomobject]@{Valid=$false;CodePoints=$count;Message='Report note contains invalid Unicode.'}}
+        $count++
+    }
+    [pscustomobject]@{Valid=($count -le 150);CodePoints=$count;Message=$(if($count -gt 150){'Report note exceeds 150 Unicode code points, including ** markers.'}else{''})}
+}
+
+function New-SqlSafeReportNoteContext {
+    param([AllowNull()][string]$Note,[scriptblock]$IdentityProvider)
+    $validation=Test-SqlSafeReportNote $Note
+    if(-not $validation.Valid){throw [ArgumentException]::new($validation.Message)}
+    if([string]::IsNullOrWhiteSpace($Note)){return [pscustomobject]@{Enabled=$false;Note='';Author='';AuthorSid=''}}
+    $author='Author unavailable';$sid=''
+    try{
+        if($IdentityProvider){$identity=& $IdentityProvider}else{$identity=[Security.Principal.WindowsIdentity]::GetCurrent()}
+        if($identity -and -not [string]::IsNullOrWhiteSpace([string]$identity.Name)){$author=[string]$identity.Name;if($identity.User){$sid=[string]$identity.User.Value}}
+    }catch{}
+    [pscustomobject]@{Enabled=$true;Note=$Note;Author=$author;AuthorSid=$sid}
+}
+
+function ConvertTo-SqlSafeReportNoteHtml {
+    param([AllowEmptyString()][string]$Note)
+    $markers=[regex]::Matches($Note,'(?<!\*)\*\*(?!\*)')
+    if($markers.Count -eq 0 -or $markers.Count%2){return [Net.WebUtility]::HtmlEncode($Note)}
+    $builder=[Text.StringBuilder]::new();$position=0
+    for($i=0;$i -lt $markers.Count;$i+=2){
+        $open=$markers[$i];$close=$markers[$i+1]
+        $content=$Note.Substring($open.Index+2,$close.Index-$open.Index-2)
+        [void]$builder.Append([Net.WebUtility]::HtmlEncode($Note.Substring($position,$open.Index-$position)))
+        if([string]::IsNullOrWhiteSpace($content) -or $content.Contains('**')){[void]$builder.Append([Net.WebUtility]::HtmlEncode('**'+$content+'**'))}
+        else{[void]$builder.Append('<strong>');[void]$builder.Append([Net.WebUtility]::HtmlEncode($content));[void]$builder.Append('</strong>')}
+        $position=$close.Index+2
+    }
+    [void]$builder.Append([Net.WebUtility]::HtmlEncode($Note.Substring($position)))
+    $builder.ToString()
+}
+
+function Add-SqlSafeReportNote {
+    param([string]$Html,$Context)
+    $block=''
+    if($Context -and $Context.Enabled){
+        $safeNote=ConvertTo-SqlSafeReportNoteHtml $Context.Note
+        $safeAuthor=[Net.WebUtility]::HtmlEncode([string]$Context.Author)
+        $block='<section class="report-note-block" aria-label="Report note"><div class="report-note-label">Report note</div><p class="report-note-text">'+$safeNote+'</p><p class="report-note-author">Added by: '+$safeAuthor+'</p></section>'
+    }
+    # Called only after all template replacements. Note/author data is never templated again.
+    if($Html.Contains('<!--REPORT_NOTE-->')){return $Html.Replace('<!--REPORT_NOTE-->',$block)}
+    $index=$Html.IndexOf('</header>')
+    if($index -ge 0){return $Html.Insert($index,$block)}
+    $index=$Html.IndexOf('<body>')
+    if($index -ge 0){return $Html.Insert($index+6,$block)}
+    return $Html
+}
+
+function Initialize-SqlSafeDialogOptions {
+    param([hashtable]$Controls,[hashtable]$Options)
+    if($Controls.ReportNoteInput){$Controls.ReportNoteInput.Text=[string]$Options.ReportNote}
+    if($Controls.CreateIndividualDBLevelReportsCheck){$Controls.CreateIndividualDBLevelReportsCheck.IsChecked=[bool]$Options.CreateIndividualDBLevelReports}
+    if($Controls.AuthDropdown -and $Options.Auth){$Controls.AuthDropdown.SelectedItem=@($Controls.AuthDropdown.Items|Where-Object {[string]$_.Tag -eq [string]$Options.Auth})[0]}
+    if($Controls.EncryptOption -and $Options.Encrypt){$Controls.EncryptOption.SelectedItem=@($Controls.EncryptOption.Items|Where-Object {[string]$_.Tag -eq [string]$Options.Encrypt})[0]}
+    if($Controls.TrustCert){$Controls.TrustCert.IsChecked=[bool]$Options.TrustServerCert}
+    if($Controls.UsernameInput){$Controls.UsernameInput.Text=[string]$Options.SqlUser}
+    if($Controls.PasswordInput -and $Options.SqlPass){
+        $pointer=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($Options.SqlPass)
+        try{$Controls.PasswordInput.Password=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)}
+    }
+}
+
+function Test-SqlSafeUserOwnerDatabase {
+    param([string]$DatabaseName,[int]$DatabaseId=5,[string]$State='ONLINE')
+    return ($DatabaseId -gt 4 -and $State -eq 'ONLINE' -and $DatabaseName -cnotin @('master','model','msdb','tempdb'))
+}
+
+function Get-SqlSafeRoleProof {
+    param([int]$PrincipalId,[object[]]$Edges,[int]$SysadminId=3)
+    $queue=[Collections.Generic.Queue[object]]::new();$queue.Enqueue(@($PrincipalId,0))
+    $visited=[Collections.Generic.HashSet[int]]::new();$complete=$true
+    while($queue.Count){
+        $node=$queue.Dequeue();$id=[int]$node[0];$depth=[int]$node[1]
+        if($id -eq $SysadminId){return [pscustomobject]@{Proven=$true;Complete=$complete}}
+        if(-not $visited.Add($id)){continue}
+        foreach($edge in @($Edges|Where-Object {[int]$_.MemberId -eq $id})){
+            if($depth -ge 32){$complete=$false;continue}
+            $queue.Enqueue(@([int]$edge.RoleId,($depth+1)))
+        }
+    }
+    [pscustomobject]@{Proven=$false;Complete=$complete}
+}
+
+function Get-SqlSafeWindowsOwnerLookup {
+    param($Connection,[string]$Owner,[bool]$CanExecute,[hashtable]$Cache)
+    if($Cache.ContainsKey($Owner)){return $Cache[$Owner]}
+    if(-not $CanExecute){$result=[pscustomobject]@{Succeeded=$false;Rows=@();Reason='EXECUTE permission on master.sys.xp_logininfo was not confirmed.'}}
+    else{
+        try{$read=Invoke-SqlSafeReadRows -Connection $Connection -Sql "DECLARE @LoginInfoResult int; EXEC @LoginInfoResult=master.sys.xp_logininfo @acctname=@OwnerName, @option=N'all'; SELECT @LoginInfoResult AS SqlSafeLoginInfoReturnCode;" -Timeout 30 -Parameters @{OwnerName=$Owner}}
+        catch{$read=[pscustomobject]@{Succeeded=$false;Rows=@()}}
+        $status=@($read.Rows|Where-Object {$_.PSObject.Properties['SqlSafeLoginInfoReturnCode']})
+        $paths=@($read.Rows|Where-Object {-not $_.PSObject.Properties['SqlSafeLoginInfoReturnCode']})
+        $succeeded=($read.Succeeded -and $status.Count -eq 1 -and [string]$status[0].SqlSafeLoginInfoReturnCode -eq '0')
+        $reason=if($succeeded -and $paths.Count){''}elseif($succeeded){'The owner-specific xp_logininfo lookup returned no permission paths.'}else{'The owner-specific xp_logininfo lookup failed. Permission, domain connectivity or account resolution may be unavailable.'}
+        $result=[pscustomobject]@{Succeeded=$succeeded;Rows=$paths;Reason=$reason}
+    }
+    $Cache[$Owner]=$result
+    return $result
+}
+
+function Resolve-SqlSafeWindowsOwner {
+    param($Connection,[string]$Owner,[bool]$CanExecute,[bool]$MetadataComplete,[object[]]$Principals,[object[]]$Edges,[string]$MachineName,[hashtable]$Cache)
+    $queue=[Collections.Generic.Queue[string]]::new();$queue.Enqueue($Owner)
+    $visited=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $proven=$false;$complete=$MetadataComplete;$reasons=[Collections.Generic.List[string]]::new();$paths=[Collections.Generic.List[string]]::new()
+    while($queue.Count){
+        $name=$queue.Dequeue();if(-not $visited.Add($name)){continue}
+        if($visited.Count -gt 64){$complete=$false;$reasons.Add('The supported Windows permission-path traversal limit was reached.');break}
+        $lookup=Get-SqlSafeWindowsOwnerLookup -Connection $Connection -Owner $name -CanExecute $CanExecute -Cache $Cache
+        if(-not $lookup.Succeeded -or -not $lookup.Rows.Count){$complete=$false;if($lookup.Reason){$reasons.Add($lookup.Reason)}}
+        $authority=($name -split '\\',2)[0]
+        if(-not $MachineName -or ($authority -ne $MachineName -and $authority -ne 'BUILTIN')){
+            $complete=$false;$reasons.Add('Domain group coverage cannot be established by xp_logininfo; Active Directory universal groups are not supported.')
+        }
+        foreach($row in $lookup.Rows){
+            $valid=$true;foreach($column in @('account name','type','privilege','mapped login name','permission path')){if(-not $row.PSObject.Properties[$column]){$valid=$false}}
+            if(-not $valid){$complete=$false;$reasons.Add('The Windows permission-path result was incomplete or ambiguous.');continue}
+            $accountType=([string]$row.type).Trim();$privilege=([string]$row.privilege).Trim()
+            if([string]$row.'account name' -ine $name -or $accountType -notin @('user','group') -or $privilege -notin @('admin','user')){
+                $complete=$false;$reasons.Add('The Windows permission-path result could not be matched conclusively to the requested account.');continue
+            }
+            $requested=@($Principals|Where-Object {[string]$_.PrincipalName -ieq $name})
+            if($requested.Count -eq 1 -and (([string]$requested[0].PrincipalType -eq 'U' -and $accountType -ne 'user') -or ([string]$requested[0].PrincipalType -eq 'G' -and $accountType -ne 'group'))){$complete=$false;$reasons.Add('Windows account type conflicted with the visible owner metadata.');continue}
+            if($privilege -eq 'admin'){$proven=$true}
+            if($privilege -eq 'user' -and [string]::IsNullOrWhiteSpace([string]$row.'mapped login name') -and [string]::IsNullOrWhiteSpace([string]$row.'permission path')){$complete=$false;$reasons.Add('No usable Windows permission path was returned.')}
+            foreach($path in @([string]$row.'mapped login name',[string]$row.'permission path')|Where-Object {-not [string]::IsNullOrWhiteSpace($_)}|Select-Object -Unique){
+                $paths.Add($path)
+                $mapped=@($Principals|Where-Object {[string]$_.PrincipalName -ieq $path})
+                if($mapped.Count -eq 1){
+                    $proof=Get-SqlSafeRoleProof -PrincipalId ([int]$mapped[0].PrincipalId) -Edges $Edges
+                    if($proof.Proven){$proven=$true};if(-not $proof.Complete){$complete=$false;$reasons.Add('SQL server-role traversal was incomplete.')}
+                }else{$complete=$false;$reasons.Add('A returned Windows permission path was outside confirmed server-principal visibility.')}
+                if($path -ine $name -and $path.Contains('\') -and ($mapped.Count -ne 1 -or [string]$mapped[0].PrincipalType -eq 'G')){$queue.Enqueue($path)}
+            }
+        }
+    }
+    if(-not $MetadataComplete){$reasons.Add('Complete server security metadata, including all server-role memberships, was not confirmed.')}
+    [pscustomobject]@{Proven=$proven;Complete=$complete;Reason=(@($reasons|Select-Object -Unique) -join ' ');Paths=@($paths|Select-Object -Unique)}
+}
+
+function Convert-SqlSafeUserOwnerEvidence {
+    param($Connection,[object[]]$Rows,[bool]$CollectionSucceeded=$true)
+    $scopes=@($Rows|Where-Object { $_.PSObject.Properties['OwnerEvidenceType'] -and $_.OwnerEvidenceType -eq 'Scope'})
+    $databases=@($Rows|Where-Object {$_.PSObject.Properties['OwnerEvidenceType'] -and $_.OwnerEvidenceType -eq 'Database' -and (Test-SqlSafeUserOwnerDatabase $_.DatabaseName ([int]$_.DatabaseId) $_.DatabaseState)})
+    $inventoryRows=@($Rows|Where-Object {$_.PSObject.Properties['OwnerEvidenceType'] -and $_.OwnerEvidenceType -eq 'InventoryDatabase'})
+    $script:OwnerExcludedDatabases=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($db in @($inventoryRows)+@($Rows|Where-Object {$_.PSObject.Properties['OwnerEvidenceType'] -and $_.OwnerEvidenceType -eq 'Database'})){
+        if(-not (Test-SqlSafeUserOwnerDatabase $db.DatabaseName ([int]$db.DatabaseId) $db.DatabaseState)){[void]$script:OwnerExcludedDatabases.Add([string]$db.DatabaseName)}else{[void]$script:OwnerExcludedDatabases.Remove([string]$db.DatabaseName)}
+    }
+    foreach($db in $inventoryRows){
+        if((Test-SqlSafeUserOwnerDatabase $db.DatabaseName ([int]$db.DatabaseId) $db.DatabaseState) -and @($databases|Where-Object {$_.DatabaseName -ceq $db.DatabaseName}).Count -eq 0){
+            $databases+=[pscustomobject]@{DatabaseId=$db.DatabaseId;DatabaseName=$db.DatabaseName;DatabaseState=$db.DatabaseState;OwnerName=$null;OwnerType=$null;OwnerPrincipalId=$null}
+        }
+    }
+    $principals=@($Rows|Where-Object {$_.PSObject.Properties['OwnerEvidenceType'] -and $_.OwnerEvidenceType -eq 'Principal'})
+    $edges=@($Rows|Where-Object {$_.PSObject.Properties['OwnerEvidenceType'] -and $_.OwnerEvidenceType -eq 'Role'})
+    $cache=@{};$output=[Collections.Generic.List[object]]::new()
+    $script:OwnerEligibleDatabases=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($db in $databases){[void]$script:OwnerEligibleDatabases.Add([string]$db.DatabaseName)}
+    foreach($scope in $scopes){
+        $id=[string]$scope.'Check ID';$metadata=([string]$scope.FullMetadata -in @('1','True') -and @($Rows|Where-Object {$_.PSObject.Properties['OwnerEvidenceType'] -and $_.OwnerEvidenceType -eq 'RoleUnavailable'}).Count -eq 0);$inventory=([string]$scope.FullInventory -in @('1','True'))
+        if(-not $inventory -or -not $CollectionSucceeded -or -not $databases.Count){
+            $reason=if(-not $databases.Count){'No online user databases were available in the confirmed inventory.'}elseif(-not $CollectionSucceeded){'Owner collection did not complete.'}else{'Complete online user-database inventory visibility was not confirmed.'}
+            $output.Add([pscustomobject]@{'Evidence Check ID'=$id;DatabaseName=$null;AssessmentStatus='Not evaluated';CoverageComplete=$false;Details=$reason;ExecutionFailure=$false;InventoryGap=$true})
+        }
+        foreach($db in $databases){
+            $known=(-not [string]::IsNullOrWhiteSpace([string]$db.OwnerName) -and [string]$db.OwnerType -in @('S','U','G','E','X') -and $null -ne $db.OwnerPrincipalId)
+            $complete=$known;$finding=$false;$reason='';$paths=@()
+            if(-not $known){$complete=$false;$reason='The user-database owner could not be resolved from visible server security metadata.'}
+            elseif($id -eq '078'){$finding=([string]$db.OwnerType -in @('U','G'))}
+            else{
+                $role=Get-SqlSafeRoleProof -PrincipalId ([int]$db.OwnerPrincipalId) -Edges $edges
+                $finding=$role.Proven;$complete=($metadata -and $role.Complete)
+                if(-not $metadata){$reason='Complete server security metadata, including all server-role memberships, was not confirmed.'}
+                if(-not $role.Complete){$reason+=' SQL server-role traversal was incomplete.'}
+                if([string]$db.OwnerType -in @('U','G')){
+                    $windows=Resolve-SqlSafeWindowsOwner -Connection $Connection -Owner $db.OwnerName -CanExecute ([string]$scope.CanLoginInfo -in @('1','True')) -MetadataComplete $metadata -Principals $principals -Edges $edges -MachineName $scope.MachineName -Cache $cache
+                    $finding=($finding -or $windows.Proven);$complete=($complete -and $windows.Complete);$reason=(@($reason,$windows.Reason)|Where-Object {$_}) -join ' ';$paths=$windows.Paths
+                }elseif([string]$db.OwnerType -ne 'S'){$complete=$false;$reason='Indirect membership for this owner principal type is outside the supported resolution scope.'}
+            }
+            if(-not $CollectionSucceeded){$complete=$false;$reason+=' Owner collection did not complete.'}
+            if($finding){
+                $output.Add([pscustomobject]@{'Check ID'=$id;DatabaseName=[string]$db.DatabaseName;OwnerName=[string]$db.OwnerName;OwnerType=[string]$db.OwnerType;MembershipEvidence=$(if($id -eq '072'){'Sysadmin membership proven.'}else{'Windows user or group owns this user database.'});PermissionPaths=($paths -join '; ')})
+            }
+            $output.Add([pscustomobject]@{'Evidence Check ID'=$id;DatabaseName=[string]$db.DatabaseName;AssessmentStatus=$(if($complete){'Assessed'}else{'Not evaluated'});CoverageComplete=$complete;Details=$reason.Trim();ExecutionFailure=$false})
+        }
+    }
+    [object[]]$output.ToArray()
+}
+
+function Get-SqlSafeNotePrefix {
+    param([AllowNull()][string]$Text,[int]$Maximum=150)
+    if($Maximum -le 0){return ''};$count=0;$index=0
+    while($index -lt $Text.Length -and $count -lt $Maximum){if([char]::IsHighSurrogate($Text[$index]) -and $index+1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$index+1])){$index+=2}else{$index++};$count++}
+    return $Text.Substring(0,$index)
+}
+
+function Set-SqlSafeNoteInputLimit {
+    param($TextBox)
+    if($TextBox.Resources.Contains('SqlSafeNoteLimit')){return}
+    $TextBox.Resources['SqlSafeNoteLimit']=$true
+    $TextBox.Add_PreviewTextInput({param($sender,$eventArgs)
+        $proposed=$sender.Text.Remove($sender.SelectionStart,$sender.SelectionLength).Insert($sender.SelectionStart,$eventArgs.Text)
+        if((Get-SqlSafeNotePrefix $proposed) -cne $proposed){$eventArgs.Handled=$true}
+    })
+    $TextBox.Add_TextChanged({param($sender,$eventArgs)
+        $limited=Get-SqlSafeNotePrefix $sender.Text
+        if($limited -cne $sender.Text){$caret=$sender.CaretIndex;$sender.Text=$limited;$sender.CaretIndex=[Math]::Min($caret,$limited.Length)}
+    })
+    [Windows.DataObject]::AddPastingHandler($TextBox,[Windows.DataObjectPastingEventHandler]{param($sender,$eventArgs)
+        if(-not $eventArgs.SourceDataObject.GetDataPresent([Windows.DataFormats]::UnicodeText)){return}
+        $paste=[string]$eventArgs.SourceDataObject.GetData([Windows.DataFormats]::UnicodeText)
+        $remaining=$sender.Text.Remove($sender.SelectionStart,$sender.SelectionLength)
+        $length=0;for($i=0;$i -lt $remaining.Length;$i++){$length++;if([char]::IsHighSurrogate($remaining[$i]) -and $i+1 -lt $remaining.Length -and [char]::IsLowSurrogate($remaining[$i+1])){$i++}}
+        $allowed=Get-SqlSafeNotePrefix -Text $paste -Maximum (150-$length)
+        $eventArgs.CancelCommand();$sender.SelectedText=$allowed;$sender.CaretIndex=$sender.SelectionStart+$sender.SelectionLength
+    })
+}
+
+function ConvertTo-SqlSafeServerFilePart {
+    param([AllowNull()][string]$Server)
+    $target=([string]$Server).Trim() -replace '^(?i)(tcp|np|lpc):',''
+    $target=($target -split ',')[0].Trim()
+    # Resolve local connection aliases so .\Instance becomes Machine$Instance.
+    $parts=$target.Split('\',2)
+    if($parts[0] -in @('.','(local)','localhost')){$parts[0]=[Environment]::MachineName}
+    $parts=@($parts | ForEach-Object {if($_.Length){$_.Substring(0,1).ToUpper()+$_.Substring(1)}else{$_}})
+    $token=([string]::Join('$',$parts)) -replace '[<>:"/\|?*\x00-\x1f]','_'
+    $token=$token.TrimEnd([char[]]' .')
+    if([string]::IsNullOrWhiteSpace($token)){$token='Unknown'}
+    # Keep the legacy readable server/instance name, without a database identity hash.
+    if($token -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)'){$token='_'+$token}
+    return $token
+}
+
+function Get-SqlSafeMainReportPath {
+    param([string]$Server,[string]$Platform,[string]$Folder,[string]$Timestamp,[string]$Database)
+    # Repeated requests for a run's main path must also keep its log aligned.
+    if ($null -eq $script:ReportFilePaths) {
+        $script:ReportFilePaths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    }
+    $identity = ConvertTo-Json -InputObject @($Folder,$Server,$Platform,$Database,$Timestamp) -Compress
+    if ($script:ReportFilePaths.ContainsKey($identity)) { return $script:ReportFilePaths[$identity] }
+    $token=ConvertTo-SqlSafeServerFilePart $Server
+    if ($Database) { $token += '_DB_' + (ConvertTo-DatabaseReportFilePart -Value $Database) }
+    $ending = '_Get-SqlSafe_{0}' -f $Timestamp
+    $tokenBudget = 240 - ([IO.Path]::GetFullPath($Folder).Length + 1) - $ending.Length - 12
+    if ($tokenBudget -lt 1) { throw 'Report folder is too long. Use a shorter working directory.' }
+    if ($token.Length -gt $tokenBudget) { $token = $token.Substring(0,$tokenBudget) }
+    $basename = $token + $ending
+    $path = Join-Path $Folder ($basename + '.html')
+    $sequence = 2
+    while ((Test-Path -LiteralPath $path) -or (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($path,'.log'))) -or
+        (@($script:ReportFilePaths.Values | Where-Object { [string]::Equals($_,$path,[StringComparison]::OrdinalIgnoreCase) }).Count -gt 0)) {
+        $path = Join-Path $Folder ('{0}_{1}.html' -f $basename,$sequence)
+        $sequence++
+    }
+    $script:ReportFilePaths.Add($identity,$path)
+    return $path
+}
+
+function Set-SqlSafeLogReportPath {
+    param([string]$ReportPath)
+    if(-not $script:WriteLogEnabled){return}
+    $target=[IO.Path]::ChangeExtension($ReportPath,'.log')
+    if([string]::IsNullOrWhiteSpace($script:LogPath)){Start-SqlSafeLogFile $target;return}
+    if([string]::Equals($script:LogPath,$target,[StringComparison]::OrdinalIgnoreCase)){return}
+    # Preserve early startup diagnostics when the dialog supplies the target later.
+    try{
+        Move-Item -LiteralPath $script:LogPath -Destination $target -ErrorAction Stop
+        $script:LogPath=$target
+        Write-Log ('Logging to: '+$target) -Color Cyan -AlwaysShow
+    }catch{Write-Host ('Could not align the log filename with the report: '+$_.Exception.Message) -ForegroundColor Yellow}
+}
+
 # --- CONFIGURATION ---
 $ScriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ReleaseVersion = '2026.6'
-$RequiredSql = '8240e261a2d979b1da1ab7cf659f243f29de0719d15463cdbac831088f065398'
+$ReleaseVersion = '2026.7'
+$script:ReportTimestamp=Get-Date -Format 'yyyyMMdd_HHmm'
+$script:ReportFilePaths=$null
+$script:RunState=New-SqlSafeRunState
+$global:SqlSafeLastRun=$null
+Set-SqlSafeExitCode 0
+try{
+    $script:ReportNoteContext=New-SqlSafeReportNoteContext -Note $ReportNote
+    if($InternalReportNoteAuthor){
+        # Set only by the alternate-Windows-account relaunch. The child runs as another account and
+        # cannot resolve the original author itself, so the parent passes the author name through.
+        if([string]::IsNullOrWhiteSpace($SqlInstance)){throw 'Internal relaunch parameter used outside a relaunch.'}
+        $authorValidation=Test-SqlSafeReportNote $InternalReportNoteAuthor
+        if(-not $authorValidation.Valid){throw 'Invalid relaunch author value.'}
+        if($script:ReportNoteContext.Enabled){$script:ReportNoteContext.Author=$InternalReportNoteAuthor;$script:ReportNoteContext.AuthorSid=''}
+    }
+}catch{Write-Log $_.Exception.Message -AlwaysShow;Set-SqlSafeExitCode 2;return}
+if($MyInvocation.InvocationName -eq '.') { throw 'Dot-sourcing Get-SqlSafe.ps1 is unsupported. Invoke the script normally.' }
+$RequiredSql = 'ca8c45aab47aa9d16ea1c7db58eb9c6783ba2ba3c1fe8b5bd5cdb3b68c22bbd6'
 $ResultsFolder = Join-Path $ScriptRoot 'Results'
 if (-not (Test-Path $ResultsFolder)) { New-Item -ItemType Directory -Path $ResultsFolder | Out-Null }
 
@@ -316,7 +861,7 @@ Write-Log "=== Get-SqlSafe Community Edition v$ReleaseVersion ==="
 
 # --- Log file opened early so all output including relaunch and validation is captured ---
 if ($script:WriteLogEnabled -and [string]::IsNullOrWhiteSpace($script:LogPath)) {
-    $earlyLogPath = Join-Path $ResultsFolder ("SQL_Security_Assessment_CommunityEdition_{0}.log" -f (Get-Date -Format 'yyMMdd_HHmmss_fff'))
+    $earlyLogPath = [IO.Path]::ChangeExtension((Get-SqlSafeMainReportPath -Server $SqlInstance -Platform $Platform -Folder $ResultsFolder -Timestamp $script:ReportTimestamp), '.log')
     Start-SqlSafeLogFile -Path $earlyLogPath
 }
 
@@ -344,51 +889,44 @@ if ($script:WindowsCredentialSpecified) {
         return
     }
 
-    function ConvertTo-PSQuotedString {
-        param([string]$Value)
-        if ($null -eq $Value) { return "''" }
-        return "'" + $Value.Replace("'", "''") + "'"
+    function ConvertTo-SqlSafeProcessArgument {
+        # Quotes one argument for the Windows command line so powershell.exe -File receives it unchanged.
+        param([AllowEmptyString()][string]$Value)
+        if ($Value -and $Value -notmatch '[\s"]') { return $Value }
+        $escaped = [regex]::Replace([string]$Value, '(\\*)"', { param($m) ($m.Groups[1].Value * 2) + '\"' })
+        $escaped = [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 })
+        return '"' + $escaped + '"'
     }
 
-    $childCommandParts = New-Object System.Collections.Generic.List[string]
-
-    $childCommandParts.Add('&')
-    $childCommandParts.Add((ConvertTo-PSQuotedString $PSCommandPath))
-    $childCommandParts.Add('-ConsoleOnly')
-    $childCommandParts.Add('-SqlInstance')
-    $childCommandParts.Add((ConvertTo-PSQuotedString $SqlInstance))
-    $childCommandParts.Add('-Auth')
-    $childCommandParts.Add('Windows')
-    $childCommandParts.Add('-Encrypt')
-    $childCommandParts.Add((ConvertTo-PSQuotedString $Encrypt))
-
-    if ($TrustServerCert) { $childCommandParts.Add('-TrustServerCert') }
+    # Script arguments use the -Name:value form so a value that starts with '-' is never read as a parameter name.
+    $childArguments = New-Object System.Collections.Generic.List[string]
+    $childArguments.Add('-ConsoleOnly')
+    $childArguments.Add('-SqlInstance:' + (ConvertTo-SqlSafeProcessArgument $SqlInstance))
+    $childArguments.Add('-Auth:Windows')
+    $childArguments.Add('-Encrypt:' + (ConvertTo-SqlSafeProcessArgument $Encrypt))
+    if ($TrustServerCert) { $childArguments.Add('-TrustServerCert') }
     if ($SkipChecks -and $SkipChecks.Count -gt 0) {
-        $childCommandParts.Add('-SkipChecks')
-        $childCommandParts.Add((ConvertTo-PSQuotedString ($SkipChecks -join ',')))
+        $childArguments.Add('-SkipChecks:' + (ConvertTo-SqlSafeProcessArgument ($SkipChecks -join ',')))
     }
-    $childCommandParts.Add('-Platform')
-    $childCommandParts.Add((ConvertTo-PSQuotedString $Platform))
-    if ($CreateIndividualDBLevelReports) { $childCommandParts.Add('-CreateIndividualDBLevelReports') }
-    if ($NoAutoOpenReport) { $childCommandParts.Add('-NoAutoOpenReport') }
-    if ($VerbosePreference -eq 'Continue') { $childCommandParts.Add('-Verbose') }
-    if ($WriteLog) { $childCommandParts.Add('-WriteLog') }
-
-    $childCommand   = $childCommandParts -join ' '
-    $encodedCommand = [Convert]::ToBase64String(
-        [System.Text.Encoding]::Unicode.GetBytes($childCommand)
-    )
+    $childArguments.Add('-Platform:' + (ConvertTo-SqlSafeProcessArgument $Platform))
+    if ($CreateIndividualDBLevelReports) { $childArguments.Add('-CreateIndividualDBLevelReports') }
+    if ($NoAutoOpenReport) { $childArguments.Add('-NoAutoOpenReport') }
+    if ($VerbosePreference -eq 'Continue') { $childArguments.Add('-Verbose') }
+    if ($WriteLog) { $childArguments.Add('-WriteLog') }
+    if ($script:ReportNoteContext.Enabled) {
+        $childArguments.Add('-ReportNote:' + (ConvertTo-SqlSafeProcessArgument $script:ReportNoteContext.Note))
+        $childArguments.Add('-InternalReportNoteAuthor:' + (ConvertTo-SqlSafeProcessArgument $script:ReportNoteContext.Author))
+    }
+    $childArgumentLine = '-NoProfile -ExecutionPolicy RemoteSigned -File ' + (ConvertTo-SqlSafeProcessArgument $PSCommandPath) + ' ' + ($childArguments -join ' ')
 
     Write-Log ("Relaunching assessment under Windows account: {0}" -f $WindowsCredential.UserName) -Color DarkGray -AlwaysShow
 
     try {
+        # A different Windows account cannot share this session, so one child PowerShell process is started
+        # as that account in a normal window; it runs the same script file and its exit code is returned.
         $child = Start-Process powershell.exe `
             -Credential $WindowsCredential `
-            -ArgumentList @(
-                '-NoProfile',
-                '-ExecutionPolicy', 'Bypass',
-                '-EncodedCommand', $encodedCommand
-            ) `
+            -ArgumentList $childArgumentLine `
             -WorkingDirectory $ScriptRoot `
             -Wait `
             -PassThru `
@@ -396,6 +934,7 @@ if ($script:WindowsCredentialSpecified) {
 
         if ($null -ne $child -and $child.ExitCode -ne 0) {
             Write-Log ("Assessment process running as '{0}' exited with code {1}." -f $WindowsCredential.UserName, $child.ExitCode) -AlwaysShow
+            if ($child.ExitCode -eq 1) { Write-Log 'The child PowerShell process could not run the script. The relaunch uses the RemoteSigned execution policy; if Get-SqlSafe.ps1 is still marked as downloaded from the internet, run Unblock-File on it and try again.' -AlwaysShow -Color DarkGray }
             Set-SqlSafeExitCode $child.ExitCode
         }
     }
@@ -410,6 +949,7 @@ if ($script:WindowsCredentialSpecified) {
         Write-AbortEntry
     }
 
+    Set-SqlSafeExitCode 0
     return
 }
 
@@ -429,7 +969,7 @@ $SqlServer                 = $null
 $Database                  = 'master'
 $script:Platform            = $Platform
 
-# Preserve the historical SQL Server defaults while requiring explicit, secure Azure settings.
+# Preserve SQL Server defaults; Azure SQL Database defaults to master with strict encryption.
 if ($Platform -eq 'AzureSQLDatabase') {
     if (-not $PSBoundParameters.ContainsKey('Auth')) {
         $Auth = 'EntraInteractive'
@@ -462,10 +1002,11 @@ if ($Platform -eq 'AzureSQLDatabase') {
         Stop-SqlSafeRun -Message 'Do not pass -SqlUser or -SqlPass with -Auth EntraInteractive.' -ExitCode 2
         return
     }
-    if (($AzureAllVisibleDatabases -and -not [string]::IsNullOrWhiteSpace($AzureDatabase)) -or (-not $AzureAllVisibleDatabases -and [string]::IsNullOrWhiteSpace($AzureDatabase))) {
-        Stop-SqlSafeRun -Message 'Azure SQL requires an explicit target: specify -AzureDatabase <name> or -AzureAllVisibleDatabases. master is not assumed.' -ExitCode 2
+    if ($AzureAllVisibleDatabases -and -not [string]::IsNullOrWhiteSpace($AzureDatabase)) {
+        Stop-SqlSafeRun -Message 'Choose one Azure SQL Database scope: -AzureDatabase <name> or -AzureAllVisibleDatabases.' -ExitCode 2
         return
     }
+    if (-not $AzureAllVisibleDatabases -and [string]::IsNullOrWhiteSpace($AzureDatabase)) { $AzureDatabase='master' }
     $AuthMethod=$Auth
     if($AuthMethod -eq 'SQL'){$Username=$SqlUser;$Password=$SqlPass}
     $Encrypt = 'Strict'
@@ -557,6 +1098,7 @@ function Import-SqlSafeAzureComponent {
         if ($null -eq $loadedModule -or -not $loadedModule.ExportedFunctions.ContainsKey('Invoke-AzureSqlCompatibilityAssessment') -or -not $loadedModule.ExportedFunctions.ContainsKey('Test-AzureSqlConnection')) {
             throw [InvalidOperationException]::new('The Azure component does not export the required compatibility or connection-test function.')
         }
+        Set-SqlSafeAzureAuthenticationOptions -UseDeviceAuthentication:$AzureUseDeviceAuthentication -TenantId $AzureTenantId
         $script:AzureModuleLoaded = $true
         return [pscustomobject]@{ Succeeded = $true; ErrorCategory = $null; SupportCode = $null; UserMessage = $null }
     }
@@ -565,7 +1107,15 @@ function Import-SqlSafeAzureComponent {
             Succeeded = $false
             ErrorCategory = 'OptionalComponentLoadFailed'
             SupportCode = 'AZURE-COMPONENT-LOAD-FAILED'
-            UserMessage = 'Azure SQL Database support could not load. Install the Microsoft SqlServer module (22.4.5.1 or later) and use a fresh Windows PowerShell 5.1 process. Entra authentication also requires Az.Accounts 5.3.4 or later. See README.md for setup commands.'
+            UserMessage = (@(
+                'Azure SQL Database support could not load. Install or update the Microsoft module:'
+                'Install-Module SqlServer -MinimumVersion 22.4.5.1 -Scope CurrentUser'
+                ''
+                'For Microsoft Entra authentication, also run:'
+                'Install-Module Az.Accounts -MinimumVersion 5.3.4 -Scope CurrentUser'
+                ''
+                'Then retry in a fresh Windows PowerShell 5.1 process. SQL authentication does not require Az.Accounts.'
+            ) -join [Environment]::NewLine)
             SanitizedDiagnostics = [pscustomobject]@{ ExceptionType = $_.Exception.GetType().FullName }
         }
     }
@@ -611,6 +1161,7 @@ function ConvertTo-SqlSafeAzureFailureResult {
     $missingCommand = $null
     $authenticationWindowRequired = $false
     $azureAccountsRequired = $false
+    $reauthenticationRequired=$false
     $current = $Exception
     $counter = 0
     while ($null -ne $current -and $counter -lt 12) {
@@ -627,6 +1178,7 @@ function ConvertTo-SqlSafeAzureFailureResult {
                 $authenticationWindowRequired=$true
             }
             if($current.Message -match 'AZURE-AZ-ACCOUNTS-REQUIRED'){$azureAccountsRequired=$true}
+            if($current.Message -match 'AZURE-ENTRA-REAUTHENTICATION-REQUIRED'){$reauthenticationRequired=$true}
             if ($typeName -eq 'System.Management.Automation.CommandNotFoundException') {
                 $commandProperty = $current.GetType().GetProperty('CommandName')
                 if ($null -ne $commandProperty) {
@@ -644,7 +1196,12 @@ function ConvertTo-SqlSafeAzureFailureResult {
     $supportCode = if ($null -ne $number) { 'SQL-{0}' -f $number } else { 'AZURE-CONNECTION-FAILED' }
     $message = 'Azure SQL connection failed. Verify network reachability, Entra sign-in, and database access. Support code: {0}.' -f $supportCode
 
-    if ($azureAccountsRequired) {
+    if($reauthenticationRequired){
+        $category='AuthenticationFailed'
+        $supportCode='AZURE-ENTRA-REAUTHENTICATION-REQUIRED'
+        $message='The Microsoft Entra SQL access token could not be reacquired. Run the assessment again and complete sign-in. Support code: AZURE-ENTRA-REAUTHENTICATION-REQUIRED.'
+    }
+    elseif ($azureAccountsRequired) {
         $category = 'OptionalModuleMissing'
         $supportCode = 'AZURE-AZ-ACCOUNTS-REQUIRED'
         $message = 'Entra sign-in requires the Microsoft Az.Accounts module, version 5.3.4 or later. Run Install-Module Az.Accounts -MinimumVersion 5.3.4 -Scope CurrentUser, then retry in a fresh PowerShell process.'
@@ -694,26 +1251,25 @@ function ConvertTo-SqlSafeAzureFailureResult {
 }
 
 function Update-DialogCompatibilityOptions {
-    param([bool]$IsAzure,$SkipSecurityAdminChecks,$SkipAzureAdminChecks,$TestBtn)
-    $SkipSecurityAdminChecks.IsEnabled = -not $IsAzure
-    $SkipAzureAdminChecks.IsEnabled = $IsAzure
-    $SkipAzureAdminChecks.Visibility = 'Visible'
-    $TestBtn.IsEnabled = (-not $IsAzure -or [bool]$SkipAzureAdminChecks.IsChecked)
-    $TestBtn.ToolTip = if($IsAzure -and -not $TestBtn.IsEnabled){'In Advanced, select Skip checks requiring server admin or Entra ID admin to enable the limited permission check.'}else{$null}
+    param([bool]$IsAzure,$SkipSecurityAdminChecks,$SkipAzureAdminChecks,$TestBtn,[bool]$IsAws=$false)
+    $SkipSecurityAdminChecks.IsEnabled=(-not $IsAzure -and -not $IsAws)
+    $SkipAzureAdminChecks.IsEnabled=$IsAzure;$SkipAzureAdminChecks.Visibility='Visible'
+    $TestBtn.IsEnabled=$true;$TestBtn.ToolTip=$null
 }
 
 function Get-SkippedCheckHtml {
     param([string]$CheckId,[string]$CheckName)
     $safeId=ConvertTo-SqlSafeHtmlText $CheckId
     $safeName=ConvertTo-SqlSafeHtmlText $CheckName
-    return "<section class='detail-section detail-section-static' data-check-id='$safeId' data-outcome='INFO'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName</td><td class='summary-check-outcome'><span class='badge outcome-NOTCHECKED'>Not checked</span></td></tr></table></section>"
+    return "<section class='detail-section detail-section-static' data-check-id='$safeId' data-outcome='INFO' data-summary-eligible='false'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName</td><td class='summary-check-outcome'><span class='badge outcome-NOTCHECKED'>Not checked</span></td></tr></table></section>"
 }
 
 function Get-DialogInput {
-    param($AzurePlatformRadio, $AwsPlatformRadio, $ServerInput, $AuthDropdown, $UsernameInput, $PasswordInput, $EncryptOption, $TrustCert, $SkipSecurityAdminChecks, $SkipAzureAdminChecks, $CreateIndividualDBLevelReportsCheck)
+    param($AzurePlatformRadio, $AwsPlatformRadio, $ServerInput, $AuthDropdown, $UsernameInput, $PasswordInput, $EncryptOption, $TrustCert, $SkipSecurityAdminChecks, $SkipAzureAdminChecks, $CreateIndividualDBLevelReportsCheck, $ReportNoteInput)
 
     $dialogSkipChecks = New-Object System.Collections.Generic.List[string]
-    if (-not [bool]$AzurePlatformRadio.IsChecked -and $SkipSecurityAdminChecks -and [bool]$SkipSecurityAdminChecks.IsChecked) {
+    foreach($id in @(Resolve-SkipChecks -RequestedSkipChecks $script:CliSkipChecks)){$dialogSkipChecks.Add($id) | Out-Null}
+    if (-not [bool]$AzurePlatformRadio.IsChecked -and -not [bool]$AwsPlatformRadio.IsChecked -and $SkipSecurityAdminChecks -and [bool]$SkipSecurityAdminChecks.IsChecked) {
         foreach ($checkId in $script:SecurityAdminRequiredCheckIds) {
             $dialogSkipChecks.Add($checkId) | Out-Null
         }
@@ -724,6 +1280,7 @@ function Get-DialogInput {
 
     $platform = if ([bool]$AzurePlatformRadio.IsChecked) { 'AzureSQLDatabase' } elseif ([bool]$AwsPlatformRadio.IsChecked) { 'AwsRds' } else { 'SQLServer' }
     [pscustomobject]@{
+        ReportNote = $(if($ReportNoteInput){[string]$ReportNoteInput.Text}else{''})
         Platform      = $platform
         SqlServer     = $ServerInput.Text.Trim()
         AzureDatabase = ''
@@ -733,7 +1290,7 @@ function Get-DialogInput {
         Password      = $PasswordInput.SecurePassword
         EncryptOption = if ($EncryptOption.SelectedItem) { [string]$EncryptOption.SelectedItem.Tag } else { 'Optional' }
         TrustCert     = [bool]$TrustCert.IsChecked
-        SkipChecks    = [string[]]$dialogSkipChecks.ToArray()
+        SkipChecks    = [string[]]@(Resolve-SkipChecks $dialogSkipChecks.ToArray())
         AwsRdsCompat  = [bool]$AwsPlatformRadio.IsChecked
         CreateIndividualDBLevelReports = ($CreateIndividualDBLevelReportsCheck -and [bool]$CreateIndividualDBLevelReportsCheck.IsChecked)
     }
@@ -749,12 +1306,15 @@ function Test-DialogInput {
         return 'Please enter a SQL Server name or Azure SQL server name.'
     }
 
+    if($InputObject.PSObject.Properties['ReportNote']){$noteValidation=Test-SqlSafeReportNote ([string]$InputObject.ReportNote);if(-not $noteValidation.Valid){return $noteValidation.Message}}
+
     if ($InputObject.Platform -eq 'AzureSQLDatabase') {
         if ($InputObject.AuthMethod -notin @('EntraInteractive','SQL')) { return 'Choose Microsoft Entra Interactive or SQL Authentication for Azure SQL Database.' }
         if ($InputObject.TrustCert) { return 'Azure SQL requires certificate validation. Disable Trust server certificate.' }
         if ($InputObject.EncryptOption -ne 'Strict') { return 'Azure SQL requires Strict encryption.' }
         if ($InputObject.AwsRdsCompat) { return 'AWS RDS compatibility cannot be used with Azure SQL Database.' }
-        if (($InputObject.AzureAllVisibleDatabases -and -not [string]::IsNullOrWhiteSpace($InputObject.AzureDatabase)) -or (-not $InputObject.AzureAllVisibleDatabases -and [string]::IsNullOrWhiteSpace($InputObject.AzureDatabase))) { return 'Choose one Azure SQL scope: enter a database name, or select all visible databases. master is not assumed.' }
+        if ($InputObject.AzureAllVisibleDatabases -and -not [string]::IsNullOrWhiteSpace($InputObject.AzureDatabase)) { return 'Choose one Azure SQL Database scope: enter a database name, or select all visible databases.' }
+        if (-not $InputObject.AzureAllVisibleDatabases -and [string]::IsNullOrWhiteSpace($InputObject.AzureDatabase)) { $InputObject.AzureDatabase='master' }
         if ($InputObject.AuthMethod -eq 'SQL' -and [string]::IsNullOrWhiteSpace($InputObject.Username)) { return 'Please enter a username for Azure SQL Authentication.' }
         if ($ForConnect -and $InputObject.AuthMethod -eq 'SQL' -and ($null -eq $InputObject.Password -or $InputObject.Password.Length -eq 0)) { return 'Please enter a password for Azure SQL Authentication.' }
         if ($InputObject.AuthMethod -eq 'EntraInteractive' -and (-not [string]::IsNullOrWhiteSpace($InputObject.Username) -or ($InputObject.Password -and $InputObject.Password.Length -gt 0))) { return 'Clear the SQL username and password when using Microsoft Entra Interactive authentication.' }
@@ -814,134 +1374,6 @@ function ConvertTo-SqlSafeHtmlText {
     [System.Net.WebUtility]::HtmlEncode([string]$Value)
 }
 
-function Format-AzureCompatibilitySummary {
-    param([Parameter(Mandatory=$true)]$Result,[Parameter(Mandatory=$true)][string]$ReportPath)
-    $checks=@($Result.DatabaseRuns|ForEach-Object{$_.Checks})
-    $executed=@($checks|Where-Object Status -eq 'Executed').Count
-    $noRows=@($checks|Where-Object Status -eq 'No Rows').Count
-    $failed=@($checks|Where-Object Status -in @('Execution Failed','Connection Failed')).Count
-    $notRun=@($checks|Where-Object Status -in @('Not Run','Not Located')).Count
-    $missing=@($checks|Where-Object Status -eq 'Evidence Missing').Count
-    $notApplicable=@($checks|Where-Object Status -eq 'Not Applicable').Count
-    @(
-        'Azure SQL original-check compatibility report completed. This is a diagnostic run, not a security assessment.'
-        ('Server: {0}; scope: {1}; authentication: {2}' -f $Result.LogicalServer,$Result.RequestedScope,$Result.AuthMethod)
-        ('Database runs: {0}; original check instances: {1}' -f $Result.DatabaseRuns.Count,$checks.Count)
-        ('Executed with output: {0}; executed with no rows: {1}; failed: {2}; missing evidence: {3}; not run/not located: {4}; not applicable: {5}' -f $executed,$noRows,$failed,$missing,$notRun,$notApplicable)
-        'No PASS/finding rollup or score is calculated. Empty output, execution failures, and missing evidence remain distinct.'
-        ('Report: {0}' -f $ReportPath)
-    ) -join [Environment]::NewLine
-}
-
-function New-AzureCompatibilityReport {
-    param([Parameter(Mandatory=$true)]$Result,[Parameter(Mandatory=$true)][object[]]$CheckCatalog,[Parameter(Mandatory=$true)][hashtable]$CheckNames,[Parameter(Mandatory=$true)][System.Collections.IDictionary]$Rules,[Parameter(Mandatory=$true)][hashtable]$RecommendationLookup,[Parameter(Mandatory=$true)][string]$ResultsFolder)
-    $items=New-Object System.Collections.Generic.List[object]
-    foreach($databaseRun in $Result.DatabaseRuns) {
-        foreach($check in $databaseRun.Checks) {
-            $id=[string]$check.CheckId
-            $catalogRow=@($CheckCatalog|Where-Object{(Normalize-CheckId ([string]$_.'Check ID')) -eq $id}|Select-Object -First 1)
-            $checkName=if($CheckNames.ContainsKey($id)){[string]$CheckNames[$id]}else{'Check '+$id}
-            $status=[string]$check.Status;$explanation=[string]$check.Explanation;$originalOutcome=$null;$interpretationLabel='Original evaluator interpretation (not scored)';$recommendationText=$null
-            if($status -eq 'Executed') {
-                $idRows=@($check.Rows|Where-Object{(Get-RowCheckId $_) -eq $id})
-                $requiredColumn=$null
-                if($id -eq '002') {
-                    $interpretationLabel='Azure SQL interpretation (not scored)'
-                    if($idRows.Count -eq 0) {$status='Evidence Missing';$explanation='The Azure SQL authentication-mode query returned rows without Check ID 002. No outcome is assigned.'}
-                    elseif(-not ($idRows[0].PSObject.Properties.Name -contains 'AuthenticationModeValue')) {$status='Evidence Missing';$explanation='The Azure SQL authentication-mode result did not include AuthenticationModeValue. No outcome is assigned.'}
-                    else {
-                        $modeValue=0
-                        if($null -eq $idRows[0].AuthenticationModeValue -or $idRows[0].AuthenticationModeValue -is [DBNull] -or -not [int]::TryParse([string]$idRows[0].AuthenticationModeValue,[ref]$modeValue)) {$status='Evidence Missing';$explanation='Azure SQL returned an unknown or NULL authentication-mode value. No outcome is assigned.'}
-                        elseif($modeValue -eq 0) {$originalOutcome='OBSERVE';$recommendationText='SQL authentication is enabled. Microsoft Entra-only authentication is not enabled. Whether Microsoft Entra authentication is otherwise configured or used cannot be determined deterministically from SQL metadata. That requires Azure control-plane metadata, which this tool does not access.';$explanation='Azure SQL reports that SQL authentication is enabled. This does not establish whether Microsoft Entra authentication is otherwise configured or used.'}
-                        elseif($modeValue -eq 1) {$originalOutcome='PASS';$explanation='Azure SQL reports that Microsoft Entra-only authentication is enabled and SQL authentication is disabled.'}
-                        else {$status='Evidence Missing';$explanation=('Azure SQL returned an unrecognized authentication-mode value ({0}). No outcome is assigned.' -f $modeValue)}
-                    }
-                }
-                if($id -ne '002' -and $Rules.Contains($id) -and $Rules[$id].ContainsKey('Column')){$requiredColumn=[string]$Rules[$id].Column}
-                if($id -ne '002' -and $idRows.Count -eq 0) {$status='Evidence Missing';$explanation='The SQL batch executed and returned rows, but none carried this original Check ID. No security outcome is assigned.'}
-                elseif($id -ne '002' -and $requiredColumn -and -not @($idRows|Where-Object{$_.PSObject.Properties.Name -contains $requiredColumn}).Count) {$status='Evidence Missing';$explanation=('The SQL batch returned rows but not the expected result column {0}. No security outcome is assigned.' -f $requiredColumn)}
-                elseif($id -ne '002') {$originalOutcome=Get-CheckOutcome -CheckId $id -Rows $idRows -RecommendationLookup $RecommendationLookup}
-            }
-            $items.Add([pscustomobject]@{CheckId=$id;CheckName=$checkName;SectionID=$(if($catalogRow.Count){[string]$catalogRow[0].SectionID}else{'999'});Section=$(if($catalogRow.Count){[string]$catalogRow[0].Section}else{'Diagnostic'});Database=$check.Database;Status=$status;Explanation=$explanation;ErrorCategory=$check.ErrorCategory;SupportCode=$check.SupportCode;SqlErrorNumber=$check.SqlErrorNumber;Rows=[object[]]@($check.Rows);OriginalOutcome=$originalOutcome;InterpretationLabel=$interpretationLabel;Recommendation=$recommendationText})
-        }
-    }
-    $statusNames=@('Executed','No Rows','Evidence Missing','Execution Failed','Connection Failed','Not Run','Not Located','Not Applicable')
-    $sectionGroups=@($items|Group-Object Section|Sort-Object{[int]($_.Group[0].SectionID)},Name)
-    $summaryRows=New-Object System.Collections.Generic.List[string]
-    foreach($group in $sectionGroups) {
-        $counts=@{};foreach($name in $statusNames){$counts[$name]=@($group.Group|Where-Object Status -eq $name).Count}
-        $summaryRows.Add("<tr><td>$(ConvertTo-SqlSafeHtmlText $group.Name)</td><td>$($group.Group.Count)</td><td>$($counts['Executed'])</td><td>$($counts['No Rows'])</td><td>$($counts['Evidence Missing'])</td><td>$($counts['Execution Failed']+$counts['Connection Failed'])</td><td>$($counts['Not Run']+$counts['Not Located'])</td><td>$($counts['Not Applicable'])</td></tr>")
-    }
-    $countsAll=@{};foreach($name in $statusNames){$countsAll[$name]=@($items|Where-Object Status -eq $name).Count}
-    $visuals=@"
-<section class='visuals-panel'><div class='visuals-title'>Diagnostic compatibility results - no security score calculated</div><div class='outcome-tiles'>
-<div class='outcome-tile diag-executed'><span class='outcome-tile-label'>Executed with output</span><span class='outcome-tile-value'>$($countsAll['Executed'])</span></div>
-<div class='outcome-tile diag-empty'><span class='outcome-tile-label'>No rows</span><span class='outcome-tile-value'>$($countsAll['No Rows'])</span></div>
-<div class='outcome-tile diag-missing'><span class='outcome-tile-label'>Evidence missing</span><span class='outcome-tile-value'>$($countsAll['Evidence Missing'])</span></div>
-<div class='outcome-tile diag-failed'><span class='outcome-tile-label'>Execution failed</span><span class='outcome-tile-value'>$($countsAll['Execution Failed']+$countsAll['Connection Failed'])</span></div>
-<div class='outcome-tile diag-notrun'><span class='outcome-tile-label'>Not run / not located</span><span class='outcome-tile-value'>$($countsAll['Not Run']+$countsAll['Not Located'])</span></div>
-<div class='outcome-tile diag-notrun'><span class='outcome-tile-label'>Not applicable</span><span class='outcome-tile-value'>$($countsAll['Not Applicable'])</span></div>
-</div><p>No standard score, PASS coverage, or security finding total is calculated from this compatibility run.</p></section>
-<section class='category-summary-panel'><div class='category-summary-title'>Diagnostic Results by Original Category</div><div class='category-summary-table-wrap'><table class='category-summary-table'><thead><tr><th>Category</th><th>Original check instances</th><th>Executed with output</th><th>No rows</th><th>Evidence missing</th><th>Failed</th><th>Not run / not located</th><th>Not applicable</th></tr></thead><tbody>$($summaryRows -join "`n")</tbody></table></div></section>
-<div class='notice-panel'><strong>DIAGNOSTIC COMPATIBILITY RUN - NOT A SECURITY ASSESSMENT.</strong> This report executes the original Get-SqlSafe SQL check batches against Azure SQL Database. A successful query with rows may show the original evaluator interpretation for reference; it is not scored. Empty output is not a PASS. Failed batches, unsupported syntax/features, missing permissions, and missing evidence stay visible as separate statuses. Azure-specific checks are not added to this report.</div>
-"@
-    $detailBlocks=New-Object System.Collections.Generic.List[string]
-    foreach($group in $sectionGroups) {
-        $safeSection=[System.Net.WebUtility]::HtmlEncode([string]$group.Name)
-        $anchor='detail-section-'+([string]$group.Group[0].SectionID)
-        $detailBlocks.Add("<h2 class='section-heading' id='$anchor'>$safeSection</h2>")
-        foreach($item in $group.Group) {
-            $safeId=[System.Net.WebUtility]::HtmlEncode($item.CheckId);$safeName=[System.Net.WebUtility]::HtmlEncode($item.CheckName);$safeDb=[System.Net.WebUtility]::HtmlEncode([string]$item.Database)
-            $statusCss=([regex]::Replace(([string]$item.Status).ToLowerInvariant(),'[^a-z0-9]+','-')).Trim('-')
-            $badge="<span class='badge diagnostic-badge diag-badge-$statusCss'>$(ConvertTo-SqlSafeHtmlText $item.Status)</span>"
-            $actual=''
-            if($item.OriginalOutcome){$actual="<p><strong>$(ConvertTo-SqlSafeHtmlText $item.InterpretationLabel):</strong> $(Get-OutcomeBadgeHtml -Outcome ([string]$item.OriginalOutcome))</p>"}
-            $recommendation=if($item.Recommendation){"<div class='recommendation-box'><strong>Recommendation:</strong> $(ConvertTo-SqlSafeHtmlText $item.Recommendation)</div>"}else{''}
-            $databaseLine=if($item.Database){"<p><strong>Database execution context:</strong> $safeDb</p>"}else{'<p><strong>Database execution context:</strong> unavailable; no database was selected from master inventory.</p>'}
-            $errorLine=''
-            if($item.ErrorCategory -or $item.SupportCode -or $null -ne $item.SqlErrorNumber){$errorLine="<p class='diagnostic-error'><strong>Sanitized diagnostic:</strong> $(ConvertTo-SqlSafeHtmlText $item.Explanation)</p>"}
-            elseif($item.Explanation){$errorLine="<p class='diagnostic-reason'>$(ConvertTo-SqlSafeHtmlText $item.Explanation)</p>"}
-            $rowsHtml=if(@($item.Rows).Count){Convert-DataRowsToHtmlTable -Rows @($item.Rows)}elseif($item.Status -eq 'Not Applicable'){'<p class="diagnostic-empty">The original SQL batch was not run because this check is not applicable to Azure SQL Database.</p>'}elseif($item.Status -in @('Not Run','Not Located')){'<p class="diagnostic-empty">No original SQL result rows are available because this check was not run or no batch was located.</p>'}else{'<p class="diagnostic-empty">No SQL result rows were returned for this check.</p>'}
-            $detailBlocks.Add(@"
-<section class='detail-section' data-check-id='$safeId' data-outcome='INFO'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName</td><td class='summary-check-outcome'>$badge</td></tr></table><div class='detail-content'>
-<p><strong>Original check:</strong> $safeId - $safeName</p>$databaseLine
-<p><strong>Compatibility result:</strong> $(ConvertTo-SqlSafeHtmlText $item.Status)</p>$actual$recommendation
-<p>$(ConvertTo-SqlSafeHtmlText $item.Explanation)</p>$errorLine
-<h3>Rows returned by the original check</h3>$rowsHtml
-</div></section>
-"@)
-        }
-    }
-    $safeServer=ConvertTo-SqlSafeHtmlText $Result.LogicalServer
-    $scopeText=if($Result.RequestedScope -eq 'AllVisibleDatabases'){'All databases visible to this identity; inventory may be incomplete'}elseif($Result.DatabaseRuns.Count -gt 0){'Explicit database: '+([string]$Result.DatabaseRuns[0].Database)}else{'Explicit database: unavailable'}
-    $safeScope=ConvertTo-SqlSafeHtmlText $scopeText
-    $date=Get-Date -Format 'yyyy-MM-dd HH:mm'
-    $databaseMeta="<div class='meta-box'><div class='meta-title'>Diagnostic scope</div><div class='meta-value'>$safeScope</div></div>"
-    $html=$EmbeddedDetailsTemplateHtml
-    $html=$html.Replace('<title>SQL Server Security Assessment Community Edition</title>','<title>Azure SQL Original Check Compatibility Report</title>')
-    $html=$html.Replace('Scope: High-Level Security Indicators (Community Edition)<!--SCOPE_SUFFIX--> | Version: {RELEASE_VERSION}','Scope: Azure SQL Database - original check compatibility diagnostics | Version: {RELEASE_VERSION}')
-    $html=$html.Replace('<!--VISUALS_PANEL-->',$visuals)
-    $controlsStart=$html.IndexOf('<div class="controls detail-controls">')
-    $detailMarker=$html.IndexOf('<!--DETAIL_BODY-->',$controlsStart)
-    if($controlsStart -ge 0 -and $detailMarker -gt $controlsStart) {
-        $diagnosticControls=@'
-<div class="controls detail-controls"><div class="controls-label">Expand a check to inspect its original SQL output and sanitized result details.</div><div class="controls-right"><button id="expandAll" type="button">Expand All</button><button id="collapseAll" type="button" class="disabled-btn" disabled>Collapse All</button></div></div>
-'@
-        $html=$html.Substring(0,$controlsStart)+$diagnosticControls+$html.Substring($detailMarker)
-    }
-    $html=$html.Replace('<!--DETAIL_BODY-->',$detailBlocks -join "`r`n")
-    $html=$html.Replace('{RELEASE_VERSION}',[string]$ReleaseVersion).Replace('{SECTION_COUNT}',[string]$sectionGroups.Count).Replace('{CHECK_COUNT}',[string]$CheckCatalog.Count).Replace('{REPORT_DATE}',[string]$date).Replace('{TARGET_SERVER}',$safeServer).Replace('<!--DATABASE_META_BOX-->',$databaseMeta).Replace('<!--INFO_ITEMS-->','')
-    $diagnosticCss=@'
-.diagnostic-badge{display:inline-block;padding:5px 9px;border-radius:5px;color:#fff;font-size:.78rem;font-weight:700;letter-spacing:.02em}.diag-badge-executed{background:#256b4b}.diag-badge-no-rows{background:#52606d}.diag-badge-evidence-missing{background:#9a6b00}.diag-badge-execution-failed,.diag-badge-connection-failed{background:#ad2532}.diag-badge-not-run,.diag-badge-not-located{background:#707983}.diag-badge-not-applicable{background:#48566a}.diag-executed{background:#256b4b}.diag-empty{background:#52606d}.diag-missing{background:#9a6b00}.diag-failed{background:#ad2532}.diag-notrun{background:#707983}.recommendation-box{border-left:4px solid #256b4b;padding:10px;background:#eef8f1;margin:10px 0}.diagnostic-error{border-left:4px solid #ad2532;padding:10px;background:#fff1f1}.diagnostic-reason{border-left:4px solid #9a6b00;padding:10px;background:#fff8e7}.diagnostic-empty{color:#52606d;font-style:italic}
-'@
-    $html=$html.Replace('</style>',$diagnosticCss+'</style>')
-    $fileToken=ConvertTo-SafeReportFilePart -Value $Result.LogicalServer
-    if(-not(Test-Path -LiteralPath $ResultsFolder -PathType Container)){New-Item -ItemType Directory -Path $ResultsFolder -Force|Out-Null}
-    $reportPath=Join-Path $ResultsFolder ('{0}_AzureSQL_Original_Check_Compatibility_{1}.html' -f $fileToken,(Get-Date -Format 'yyyyMMdd_HHmmss'))
-    [System.IO.File]::WriteAllText($reportPath,$html,(New-Object System.Text.UTF8Encoding($true)))
-    [pscustomobject]@{Published=$true;ReportPath=$reportPath;Evaluation=$items.ToArray();CheckInstances=$items.Count}
-}
-
 function New-AzureSqlCommunityReport {
     param(
         [Parameter(Mandatory=$true)]$Result,
@@ -951,7 +1383,7 @@ function New-AzureSqlCommunityReport {
         [Parameter(Mandatory=$true)][string]$ResultsFolder,
         [string]$OnlyDatabase,
         [switch]$CreateIndividualReports,
-        [string]$Timestamp=(Get-Date -Format 'yyyyMMdd_HHmmss')
+        [string]$Timestamp=(Get-Date -Format 'yyyyMMdd_HHmm')
     )
 
     $runs=@($Result.DatabaseRuns | Where-Object { -not $OnlyDatabase -or $_.Database -ceq $OnlyDatabase })
@@ -959,7 +1391,7 @@ function New-AzureSqlCommunityReport {
     if(-not $OnlyDatabase -and $Result.SystemOverview){$checks+=@($Result.SystemOverview)}
     $hasEvidence=@($checks | Where-Object Status -in @('Executed','No Rows')).Count -gt 0
     $onlySkippedOrPlatformDefined=($checks.Count -gt 0 -and @($checks | Where-Object Status -notin @('Skipped','Platform defined')).Count -eq 0)
-    if(-not $hasEvidence -and -not $onlySkippedOrPlatformDefined){
+    if($checks.Count -eq 0){
         return [pscustomobject]@{ Published=$false; ReportPath=$null; IndividualReports=@(); Assessed=0; Partial=0; Skipped=@($checks | Where-Object Status -eq 'Skipped' | Select-Object -ExpandProperty CheckId -Unique).Count; NotAssessed=@($checks | Where-Object Status -notin @('Not Applicable','Skipped') | Select-Object -ExpandProperty CheckId -Unique).Count; NotApplicable=@($checks | Where-Object Status -eq 'Not Applicable' | Select-Object -ExpandProperty CheckId -Unique).Count; UniqueChecks=@($checks | Select-Object -ExpandProperty CheckId -Unique).Count; UserMessage='No Azure SQL check completed successfully. No security report was written.' }
     }
 
@@ -1006,8 +1438,13 @@ function New-AzureSqlCommunityReport {
                         $explanation=('The query did not return required column {0}; no outcome was assigned.' -f $requiredColumn)
                     }
                     elseif($status -eq 'No Rows' -and $id -in @('800','079')){$explanation='The informational query completed but returned no rows; no outcome was assigned.'}
+                    elseif($issue=Get-CheckEvidenceIssue -CheckId $id -Rows $idRows){$explanation=$issue}
                     else{$outcome=Get-CheckOutcome -CheckId $id -Rows $idRows -RecommendationLookup $RecommendationLookup;if($id -eq '004'){$sampleCount=Get-NumericValueFromColumn -Rows $idRows -ColumnName 'ConnectionSampleCount';if($outcome -eq 'FAIL' -or ($null -ne $sampleCount -and $sampleCount -lt 10)){$outcome='OBSERVE'}};$displayStatus='Assessed'}
                 }
+            }
+            if($status -eq 'Execution Failed' -and $idRows.Count){
+                $outcome=Get-CheckOutcome -CheckId $id -Rows $idRows -RecommendationLookup $RecommendationLookup
+                if($outcome -eq 'PASS'){$outcome='INFO'}else{$displayStatus='Partially assessed'}
             }
             $catalogRow=$catalogLookup[$id]
             $items.Add([pscustomobject]@{CheckId=$id;CheckName=$(if($CheckNames.ContainsKey($id)){$CheckNames[$id]}else{'Check '+$id});SectionID=$(if($catalogRow){[string]$catalogRow.SectionID}else{'999'});Section=$(if($catalogRow){[string]$catalogRow.Section}else{'Unmapped'});Database=[string]$check.Database;Outcome=$outcome;DisplayStatus=$displayStatus;Explanation=$explanation;Rows=[object[]]$idRows;Recommendation=$recommendation})
@@ -1024,8 +1461,8 @@ function New-AzureSqlCommunityReport {
         $id=[string]$catalogRow.'Check ID'
         $instances=@($databaseItems | Where-Object CheckId -eq $id)
         if($instances.Count -eq 0){continue}
-        $assessedInstances=@($instances | Where-Object DisplayStatus -eq 'Assessed')
-        $gaps=@($instances | Where-Object DisplayStatus -eq 'Not assessed')
+        $assessedInstances=@($instances | Where-Object DisplayStatus -in @('Assessed','Partially assessed'))
+        $gaps=@($instances | Where-Object DisplayStatus -in @('Not assessed','Partially assessed'))
         $allNotApplicable=@($instances | Where-Object DisplayStatus -eq 'Not applicable').Count -eq $instances.Count
         $allOutsideSql=@($instances | Where-Object DisplayStatus -eq 'Outside SQL visibility').Count -eq $instances.Count
         $allSkipped=@($instances | Where-Object DisplayStatus -eq 'Skipped').Count -eq $instances.Count
@@ -1041,31 +1478,36 @@ function New-AzureSqlCommunityReport {
                 $mergedRows.Add([pscustomobject]$record)
             }
         }
-        $masterScoped=($id -eq '015' -or ([string]$catalogRow.SectionID -in @('0','6','12','13') -and $id -ne '129'))
+        $masterScoped=($id -eq '015' -or ([string]$catalogRow.SectionID -in @('0','6','12','13') -and $id -notin @('129','003','004')))
         $explanation=if($displayStatus -eq 'Partially assessed'){'Some selected databases could not be evaluated.'}elseif($displayStatus -eq 'Not assessed' -and $masterScoped){'The master database did not supply enough evidence for this check. '+[string]$instances[0].Explanation}elseif($displayStatus -eq 'Not assessed'){'The selected databases did not supply enough evidence for this check.'}elseif($displayStatus -eq 'Not applicable'){$instances[0].Explanation}else{''}
         $azureRecommendation=@($instances | Where-Object Recommendation | Select-Object -First 1)
         $items.Add([pscustomobject]@{CheckId=$id;CheckName=$instances[0].CheckName;SectionID=$instances[0].SectionID;Section=$instances[0].Section;Outcome=$outcome;DisplayStatus=$displayStatus;Explanation=$explanation;Rows=[object[]]$mergedRows.ToArray();Recommendation=$(if($azureRecommendation.Count){$azureRecommendation[0].Recommendation}else{$null})})
     }
 
     $allItems=[object[]]$items.ToArray()
-    $assessed=@($allItems | Where-Object DisplayStatus -eq 'Assessed').Count
+    $assessed=@($allItems | Where-Object DisplayStatus -in @('Assessed','Partially assessed')).Count
     $partial=@($allItems | Where-Object DisplayStatus -eq 'Partially assessed').Count
-    $notAssessed=@($allItems | Where-Object DisplayStatus -eq 'Not assessed').Count
+    $notAssessed=@($allItems | Where-Object DisplayStatus -in @('Not assessed','Partially assessed')).Count
     $skippedCount=@($allItems | Where-Object DisplayStatus -eq 'Skipped').Count
     $notApplicable=@($allItems | Where-Object DisplayStatus -eq 'Not applicable').Count
-    $infoCount=@($allItems | Where-Object Outcome -eq 'INFO').Count
-    $coreCount=@($allItems | Where-Object Outcome -in @('PASS','OBSERVE','WARNING','FAIL')).Count
+    $infoCount=@($allItems | Where-Object {(Test-SqlSafeSummaryEligible $_) -and $_.Outcome -eq 'INFO'}).Count
+    $coreCount=@(Get-ActionableChecks -Items $allItems).Count
     $sections=@($allItems | Group-Object Section | Sort-Object { [int]$_.Group[0].SectionID },Name)
     $categoryRows=New-Object System.Collections.Generic.List[string]
     foreach($section in $sections){
-        $group=@($section.Group)
+        $group=@($section.Group|Where-Object {Test-SqlSafeSummaryEligible $_})
         $cells=@('PASS','OBSERVE','WARNING','FAIL') | ForEach-Object { @($group | Where-Object Outcome -eq $_).Count }
-        $categoryRows.Add("<tr><td>$(ConvertTo-SqlSafeHtmlText $section.Name)</td><td>$(@($group|Where-Object Outcome -eq 'INFO').Count)</td><td>$($cells[0])</td><td>$($cells[1])</td><td>$($cells[2])</td><td>$($cells[3])</td><td>$(@($group|Where-Object DisplayStatus -eq 'Partially assessed').Count)</td><td>$(@($group|Where-Object DisplayStatus -eq 'Not assessed').Count)</td><td>$($group.Count)</td></tr>")
+        $sectionAnchor='detail-section-'+[string]$section.Group[0].SectionID
+        $failClass=if($cells[3]){'category-summary-count status-FAIL'}else{'category-summary-count outcome-zero'}
+        $warningClass=if($cells[2]){'category-summary-count status-WARNING'}else{'category-summary-count outcome-zero'}
+        $categoryRows.Add("<tr><td><a class='category-link' href='#$sectionAnchor'>$(ConvertTo-SqlSafeHtmlText $section.Name)</a></td><td><span class='$failClass'>$($cells[3])</span></td><td><span class='$warningClass'>$($cells[2])</span></td><td><span class='category-summary-count outcome-zero'>$($cells[1])</span></td><td><span class='category-summary-count outcome-zero'>$($cells[0])</span></td><td><span class='category-summary-count outcome-zero'>$(@($group|Where-Object Outcome -eq 'INFO').Count)</span></td><td><span class='category-summary-count outcome-zero'>$(@($group|Where-Object DisplayStatus -eq 'Partially assessed').Count)</span></td><td><span class='category-summary-count outcome-zero'>$(@($group|Where-Object DisplayStatus -in @('Not assessed','Partially assessed')).Count)</span></td><td><span class='category-summary-count outcome-zero indicator-count'>$($group.Count)</span></td></tr>")
     }
     $categoryHtml=@"
-<section class='category-summary-panel' aria-label='Checks and status counts by category'><div class='category-summary-title'>Checks and Status by Category</div><div class='category-summary-table-wrap'><table class='category-summary-table'><thead><tr><th>Category</th><th>INFO</th><th>PASS</th><th>OBSERVE</th><th>WARNING</th><th>FAIL</th><th>Partial</th><th>Not assessed</th><th>Indicators</th></tr></thead><tbody>$($categoryRows -join "`n")</tbody></table></div></section>
+<section class='category-summary-panel' aria-label='Checks and status counts by category'><div class='category-summary-title'>Checks and Status by Category</div><div class='category-summary-table-wrap'><table class='category-summary-table'><thead><tr><th>Category</th><th>FAIL</th><th>WARNING</th><th>OBSERVE</th><th>PASS</th><th>INFO</th><th>Partial</th><th>Not assessed</th><th>Total</th></tr></thead><tbody>$($categoryRows -join "`n")</tbody></table></div>$(Get-OutcomeLegendHtml)</section>
 "@
     $detailBlocks=New-Object System.Collections.Generic.List[string]
+    if($OnlyDatabase){$detailBlocks.Add("<p class='shared-master-context'>Server-scoped checks and System Overview were collected once against master. They are included here as shared context, not as measurements from this database.</p>")}
+    if(-not $OnlyDatabase){foreach($item in @($allItems|Where-Object DisplayStatus -in @('Not assessed','Partially assessed'))){$script:RunState.CoverageGaps.Add([pscustomobject]@{CheckId=$item.CheckId;Reason=$item.DisplayStatus})}}
     $administratorMessage=switch([string]$Result.AdministratorObservation){
         'LikelyAdministrator' {'Based on indirect observation, the account running the assessment is likely Server admin or Microsoft Entra administrator, but SQL metadata cannot confirm that status deterministically. Use the Azure control plane to verify administrator status.'}
         'NotAdministrator' {'Based on indirect observation, the account running the assessment is likely not Server admin or Microsoft Entra administrator, but SQL metadata cannot confirm that status deterministically. Use the Azure control plane to verify administrator status.'}
@@ -1084,29 +1526,29 @@ function New-AzureSqlCommunityReport {
     $detailBlocks.Add("<section class='notice-panel azure-reliability-notice'><p>$(ConvertTo-SqlSafeHtmlText $administratorMessage)</p></section>")
     $detailBlocks.Add($categoryHtml)
     foreach($section in $sections){
-        $detailBlocks.Add("<h2 class='section-heading' id='detail-section-$($section.Group[0].SectionID)'>$(ConvertTo-SqlSafeHtmlText $section.Name)</h2>")
+        $detailBlocks.Add("<h2 class='section-heading' id='detail-section-$($section.Group[0].SectionID)'><span>$(ConvertTo-SqlSafeHtmlText $section.Name)</span><a class='back-to-top' href='#top'>Back to top &#8593;</a></h2>")
         foreach($item in $section.Group){
             if($item.DisplayStatus -eq 'Skipped'){
                 $detailBlocks.Add((Get-SkippedCheckHtml -CheckId $item.CheckId -CheckName $item.CheckName))
                 continue
             }
             $safeId=ConvertTo-SqlSafeHtmlText $item.CheckId;$safeName=ConvertTo-SqlSafeHtmlText $item.CheckName
-            $outcome=[string]$item.Outcome;$badge=Get-OutcomeBadgeHtml -Outcome $outcome
+            $outcome=[string]$item.Outcome;$badge=Get-OutcomeBadgeHtml -Outcome $outcome -DisplayLabel $(if(-not (Test-SqlSafeSummaryEligible $item)){'Not assessed'}else{$outcome})
             $profile=Get-AzureSqlCheckProfile -CheckId $item.CheckId
             $managedLabelHtml=''
             if($null -ne $profile){
                 $managedLabelHtml='<span class="managed-label managed-label-azure"><span class="managed-label-dot"></span>Azure SQL Database &middot; '+(ConvertTo-SqlSafeHtmlText $profile.Label)+'</span>'
                 if($item.CheckId -ne '059'){
-                    $detailBlocks.Add("<section class='detail-section detail-section-static' data-check-id='$safeId' data-outcome='$outcome'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName$managedLabelHtml</td><td class='summary-check-outcome'>$badge</td></tr></table></section>")
+                    $detailBlocks.Add("<section class='detail-section detail-section-static' data-check-id='$safeId' data-outcome='$outcome' data-summary-eligible='$((Test-SqlSafeSummaryEligible $item).ToString().ToLowerInvariant())'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName$managedLabelHtml</td><td class='summary-check-outcome'>$badge</td></tr></table></section>")
                     continue
                 }
             }
             if($outcome -eq 'PASS'){
-                $detailBlocks.Add("<section class='detail-section detail-section-static' data-check-id='$safeId' data-outcome='$outcome'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName$managedLabelHtml</td><td class='summary-check-outcome'>$badge</td></tr></table></section>")
+                $detailBlocks.Add("<section class='detail-section detail-section-static' data-check-id='$safeId' data-outcome='$outcome' data-summary-eligible='$((Test-SqlSafeSummaryEligible $item).ToString().ToLowerInvariant())'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName$managedLabelHtml</td><td class='summary-check-outcome'>$badge</td></tr></table></section>")
                 continue
             }
             $stateHtml=if($item.DisplayStatus -eq 'Assessed'){''}else{"<p class='azure-status'><strong>$(ConvertTo-SqlSafeHtmlText $item.DisplayStatus):</strong> $(ConvertTo-SqlSafeHtmlText $item.Explanation)</p>"}
-            $rowHtml=if(@($item.Rows).Count -gt 0){Convert-DataRowsToHtmlTable -Rows @($item.Rows)}elseif($item.DisplayStatus -eq 'Assessed'){'<div class="empty-detail">The query completed with no matching rows.</div>'}else{''}
+            $rowHtml=if(@($item.Rows).Count -gt 0){Convert-DataRowsToHtmlTable -Rows @($item.Rows) -CheckId $item.CheckId}elseif($item.DisplayStatus -eq 'Assessed'){'<div class="empty-detail">The query completed with no matching rows.</div>'}else{''}
             $recommendationHtml=''
             if($item.DisplayStatus -in @('Assessed','Partially assessed') -and $item.CheckId -ne '800' -and $outcome -ne 'INFO'){
                 $lookup=@{};$lookup[$item.CheckId]=$RecommendationLookup[$item.CheckId]
@@ -1127,30 +1569,25 @@ function New-AzureSqlCommunityReport {
                 $recommendationHtml=Get-RecommendationPanelHtml -Outcome 'INFO' -CheckId '059' -RecommendationLookup $lookup -DetailRowCount 0
             }
             $detailBlocks.Add(@"
-<section class='detail-section' data-check-id='$safeId' data-outcome='$outcome'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName$managedLabelHtml</td><td class='summary-check-outcome'>$badge</td></tr></table><div class='detail-content'>$stateHtml$rowHtml$recommendationHtml</div></section>
+<section class='detail-section' data-check-id='$safeId' data-outcome='$outcome' data-summary-eligible='$((Test-SqlSafeSummaryEligible $item).ToString().ToLowerInvariant())'><table class='compact-summary-table'><tr><td class='summary-check-id'>($safeId)</td><td class='summary-check-name'>$safeName$managedLabelHtml</td><td class='summary-check-outcome'>$badge</td></tr></table><div class='detail-content'>$stateHtml$rowHtml$recommendationHtml</div></section>
 "@)
         }
     }
 
-    $visuals=@'
-<div class="visuals-panel"><div class="visuals-title">Outcome Distribution</div><div class="chart-row"><div class="chart-bars">
-<div class="chart-bar-wrap"><div class="chart-track"><div class="chart-bar outcome-PASS" id="bar-pass" style="height:0%;"><div class="chart-bar-pct-inside" id="bar-pass-pct">0%</div></div></div><div class="chart-label">PASS (<span id="bar-pass-value">0</span>)</div></div>
-<div class="chart-bar-wrap"><div class="chart-track"><div class="chart-bar outcome-OBSERVE" id="bar-observe" style="height:0%;"><div class="chart-bar-pct-inside" id="bar-observe-pct">0%</div></div></div><div class="chart-label">OBSERVE (<span id="bar-observe-value">0</span>)</div></div>
-<div class="chart-bar-wrap"><div class="chart-track"><div class="chart-bar outcome-WARNING" id="bar-warning" style="height:0%;"><div class="chart-bar-pct-inside dark-text" id="bar-warning-pct">0%</div></div></div><div class="chart-label">WARNING (<span id="bar-warning-value">0</span>)</div></div>
-<div class="chart-bar-wrap"><div class="chart-track"><div class="chart-bar outcome-FAIL" id="bar-fail" style="height:0%;"><div class="chart-bar-pct-inside" id="bar-fail-pct">0%</div></div></div><div class="chart-label">FAIL (<span id="bar-fail-value">0</span>)</div></div>
-</div></div></div>
-'@
+    $visuals=Get-OutcomeSummaryPanelHtml
     $safeServer=ConvertTo-SqlSafeHtmlText $Result.LogicalServer
     $html=$EmbeddedDetailsTemplateHtml.Replace('<!--DETAIL_HEADER-->','').Replace('<!--DETAIL_NAVIGATION-->','')
-    $html=$html.Replace('Scope: High-Level Security Indicators (Community Edition)<!--SCOPE_SUFFIX--> | Version: {RELEASE_VERSION}','Scope: Azure SQL Database (Community Edition) | Version: {RELEASE_VERSION}')
+    $html=$html.Replace('Scope: High-Level Security Indicators (','Scope: Azure SQL Database (').Replace('<!--SCOPE_SUFFIX-->','').Replace('<!--SCOPE_PANEL-->',(Get-SqlSafeScopePanelHtml -Platform 'AzureSQLDatabase'))
     $html=$html.Replace('<!--VISUALS_PANEL-->',$visuals).Replace('<!--DETAIL_BODY-->',($detailBlocks -join "`r`n"))
-    $html=$html.Replace('{RELEASE_VERSION}',[string]$ReleaseVersion).Replace('{SECTION_COUNT}',[string]$sections.Count).Replace('{CHECK_COUNT}',[string]$coreCount).Replace('{REPORT_DATE}',(ConvertTo-SqlSafeHtmlText (Get-Date -Format 'yyyy-MM-dd HH:mm'))).Replace('{TARGET_SERVER}',$safeServer).Replace('<!--DATABASE_META_BOX-->','').Replace('<!--INFO_ITEMS-->',("<div class='meta-title meta-title-sub'>Informational Items</div><div class='meta-value'>{0}</div>" -f $infoCount))
+    $html=$html.Replace('{RELEASE_VERSION}',[string]$ReleaseVersion).Replace('{SECTION_COUNT}',[string]$sections.Count).Replace('{CHECK_COUNT}',[string]$coreCount).Replace('{REPORT_DATE}',(ConvertTo-SqlSafeHtmlText (Get-Date -Format 'yyyy-MM-dd HH:mm'))).Replace('{TARGET_SERVER}',$safeServer).Replace('<!--DATABASE_META_BOX-->','').Replace('<!--INFO_ITEMS-->',("Informational items: {0} &middot; " -f $infoCount))
     $html=$html.Replace('</style>','.azure-status{padding:10px;background:#fff8e7;border-left:4px solid #c27c0e}</style>')
     if(-not(Test-Path -LiteralPath $ResultsFolder -PathType Container)){New-Item -ItemType Directory -Path $ResultsFolder -Force|Out-Null}
-    $fileToken=ConvertTo-SafeReportFilePart -Value $Result.LogicalServer
-    if($OnlyDatabase){$fileToken+='_'+(ConvertTo-AzureSafeFileToken -Value $OnlyDatabase)}
-    $reportPath=Join-Path $ResultsFolder ('{0}_AzureSQL_Security_Assessment_CommunityEdition_{1}.html' -f $fileToken,$Timestamp)
-    [System.IO.File]::WriteAllText($reportPath,$html,(New-Object System.Text.UTF8Encoding($true)))
+    $reportPath=Get-SqlSafeMainReportPath -Server $Result.LogicalServer -Platform AzureSQLDatabase -Folder $ResultsFolder -Timestamp $Timestamp
+    if($OnlyDatabase){
+        $reportPath=Get-SqlSafeMainReportPath -Server $Result.LogicalServer -Platform AzureSQLDatabase -Folder $ResultsFolder -Timestamp $Timestamp -Database $OnlyDatabase
+    }else{Set-SqlSafeLogReportPath $reportPath}
+    $html=Add-SqlSafeReportNote -Html $html -Context $script:ReportNoteContext
+    $publicationSucceeded=Publish-SqlSafeHtml -Path $reportPath -Html $html -State $script:RunState
     $individual=New-Object System.Collections.Generic.List[string]
     if($CreateIndividualReports -and -not $OnlyDatabase){
         foreach($run in $runs){
@@ -1159,7 +1596,7 @@ function New-AzureSqlCommunityReport {
             if($sub.Published){$individual.Add($sub.ReportPath)}
         }
     }
-    [pscustomobject]@{Published=$true;ReportPath=$reportPath;IndividualReports=[string[]]$individual.ToArray();Assessed=$assessed;Partial=$partial;NotAssessed=$notAssessed;Skipped=$skippedCount;NotApplicable=$notApplicable;UniqueChecks=$allItems.Count;UserMessage='Original Get-SqlSafe Community Edition report written for Azure SQL Database.'}
+    [pscustomobject]@{Published=$publicationSucceeded;ReportPath=$(if($publicationSucceeded){$reportPath}else{$null});IndividualReports=[string[]]$individual.ToArray();Assessed=$assessed;Partial=$partial;NotAssessed=$notAssessed;Skipped=$skippedCount;NotApplicable=$notApplicable;UniqueChecks=$allItems.Count;UserMessage=$(if($publicationSucceeded){'Original Get-SqlSafe Community Edition report written for Azure SQL Database.'}else{'Required Azure SQL Database report could not be published.'})}
 }
 
 function Build-TestConnectionString {
@@ -1249,265 +1686,36 @@ SELECT
 
 
 function Invoke-SqlPermissionCheck {
-    param(
-        [Parameter(Mandatory)]$InputObject
-    )
-
-    if ($InputObject.Platform -eq 'AzureSQLDatabase') {
-        if(@($script:AzureAdminRequiredCheckIds | Where-Object { $_ -notin @($InputObject.SkipChecks) }).Count){throw 'For Azure SQL Database, select Skip checks requiring server admin or Entra ID admin before testing permissions. Administrator access for checks 003, 004 and 015 cannot be verified by this preflight.'}
-        $component = Import-SqlSafeAzureComponent
-        if (-not $component.Succeeded) { throw $component.UserMessage }
-        $result=Test-AzureSqlPermissions -Server $InputObject.SqlServer -FailureTranslator ${function:ConvertTo-SqlSafeAzureFailureResult} -AuthMethod $InputObject.AuthMethod -Username $InputObject.Username -Password $InputObject.Password
+    param([Parameter(Mandatory=$true)]$InputObject)
+    if($InputObject.Platform -eq 'AzureSQLDatabase'){
+        $component=Import-SqlSafeAzureComponent
+        if(-not $component.Succeeded){throw $component.UserMessage}
+        $result=Test-AzureSqlPermissions -Server $InputObject.SqlServer -FailureTranslator ${function:ConvertTo-SqlSafeAzureFailureResult} -AuthMethod $InputObject.AuthMethod -Username $InputObject.Username -Password $InputObject.Password -SkipCheckIds @($InputObject.SkipChecks)
         if(-not $result.Succeeded){throw $result.UserMessage}
         return $result
     }
-
-    $connectionString = Build-TestConnectionString -InputObject $InputObject
-
-    if ($InputObject.AuthMethod -eq 'SQL') {
-        $InputObject.Password.MakeReadOnly()
-        $credential = New-Object System.Data.SqlClient.SqlCredential($InputObject.Username, $InputObject.Password)
-        $connection  = New-Object System.Data.SqlClient.SqlConnection($connectionString, $credential)
-    }
-    else {
-        $connection = New-Object System.Data.SqlClient.SqlConnection($connectionString)
-    }
-
-    try {
-        $connection.Open()
-
-        $metadataCommand = $connection.CreateCommand()
-        $metadataCommand.CommandText = @"
-DECLARE @ProductVersion nvarchar(128) = CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128));
-DECLARE @MajorVersion int = CAST(PARSENAME(@ProductVersion, 4) AS int);
-DECLARE @MinorVersion int = CAST(PARSENAME(@ProductVersion, 3) AS int);
-
-SELECT
-    SUSER_SNAME() AS ExecutionLogin,
-    @ProductVersion AS ProductVersion,
-    @MajorVersion AS MajorVersion,
-    CONVERT(nvarchar(100),
-        CASE
-            WHEN @MajorVersion = 17 THEN 'SQL Server 2025'
-            WHEN @MajorVersion = 16 THEN 'SQL Server 2022'
-            WHEN @MajorVersion = 15 THEN 'SQL Server 2019'
-            WHEN @MajorVersion = 14 THEN 'SQL Server 2017'
-            WHEN @MajorVersion = 13 THEN 'SQL Server 2016'
-            WHEN @MajorVersion = 12 THEN 'SQL Server 2014'
-            WHEN @MajorVersion = 11 THEN 'SQL Server 2012'
-            WHEN @MajorVersion = 10 AND @MinorVersion = 0  THEN 'SQL Server 2008'
-            WHEN @MajorVersion = 10 AND @MinorVersion = 50 THEN 'SQL Server 2008 R2'
-            WHEN @MajorVersion = 9  THEN 'SQL Server 2005'
-            WHEN @MajorVersion = 8  THEN 'SQL Server 2000'
-            ELSE 'Unknown Version'
-        END) AS SqlServerVersion
-"@
-
-        $metadataReader = $metadataCommand.ExecuteReader()
-        $executionLogin = ''
-        $productVersion = ''
-        $sqlServerVersion = ''
-        $majorVersion = 0
-
-        if ($metadataReader.Read()) {
-            if ($metadataReader['ExecutionLogin'] -ne [DBNull]::Value) {
-                $executionLogin = [string]$metadataReader['ExecutionLogin']
-            }
-
-            if ($metadataReader['ProductVersion'] -ne [DBNull]::Value) {
-                $productVersion = [string]$metadataReader['ProductVersion']
-            }
-
-            if ($metadataReader['SqlServerVersion'] -ne [DBNull]::Value) {
-                $sqlServerVersion = [string]$metadataReader['SqlServerVersion']
-            }
-
-            if ($metadataReader['MajorVersion'] -ne [DBNull]::Value) {
-                $majorVersion = [int]$metadataReader['MajorVersion']
-            }
-        }
-
-        $metadataReader.Close()
-
-        if ($majorVersion -ge 16) {
-            if ($InputObject.PSObject.Properties['AwsRdsCompat'] -and [bool]$InputObject.AwsRdsCompat) {
-                $permissionSql = @"
-SELECT
-    v.permission_name AS role_or_permission,
-    CASE HAS_PERMS_BY_NAME(NULL, NULL, v.permission_name)
-        WHEN 1 THEN N'Yes'
-        WHEN 0 THEN N'No'
-        ELSE N'UNKNOWN'
-    END AS check_status
-FROM (VALUES
-    (N'VIEW SERVER SECURITY STATE'),
-    (N'VIEW ANY SECURITY DEFINITION'),
-    (N'VIEW SERVER PERFORMANCE STATE')
-) v(permission_name);
-"@
-            }
-            else {
-                $permissionSql = @"
-SELECT
-    N'securityadmin OR sysadmin' AS role_or_permission,
-    CASE
-        WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1
-          OR IS_SRVROLEMEMBER(N'securityadmin') = 1
-        THEN N'Yes'
-        ELSE N'No'
-    END AS check_status
-
-UNION ALL
-
-SELECT
-    v.permission_name AS role_or_permission,
-    CASE HAS_PERMS_BY_NAME(NULL, NULL, v.permission_name)
-        WHEN 1 THEN N'Yes'
-        WHEN 0 THEN N'No'
-        ELSE N'UNKNOWN'
-    END AS check_status
-FROM (VALUES
-    (N'VIEW SERVER SECURITY STATE'),
-    (N'VIEW ANY SECURITY DEFINITION'),
-    (N'VIEW SERVER PERFORMANCE STATE'),
-    (N'CONNECT ANY DATABASE')
-) v(permission_name);
-"@
-            }
-        }
-        elseif ($majorVersion -ge 12) {
-            if ($InputObject.PSObject.Properties['AwsRdsCompat'] -and [bool]$InputObject.AwsRdsCompat) {
-                $permissionSql = @"
-SELECT
-    v.permission_name AS role_or_permission,
-    CASE HAS_PERMS_BY_NAME(NULL, NULL, v.permission_name)
-        WHEN 1 THEN N'Yes'
-        WHEN 0 THEN N'No'
-        ELSE N'UNKNOWN'
-    END AS check_status
-FROM (VALUES
-    (N'VIEW SERVER STATE'),
-    (N'VIEW ANY DEFINITION')
-) v(permission_name);
-"@
-            }
-            else {
-                $permissionSql = @"
-SELECT
-    N'securityadmin OR sysadmin' AS role_or_permission,
-    CASE
-        WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1
-          OR IS_SRVROLEMEMBER(N'securityadmin') = 1
-        THEN N'Yes'
-        ELSE N'No'
-    END AS check_status
-
-UNION ALL
-
-SELECT
-    v.permission_name AS role_or_permission,
-    CASE HAS_PERMS_BY_NAME(NULL, NULL, v.permission_name)
-        WHEN 1 THEN N'Yes'
-        WHEN 0 THEN N'No'
-        ELSE N'UNKNOWN'
-    END AS check_status
-FROM (VALUES
-    (N'VIEW SERVER STATE'),
-    (N'VIEW ANY DEFINITION'),
-    (N'CONNECT ANY DATABASE')
-) v(permission_name);
-"@
-            }
-        }
-        else {
-            $permissionSql = @"
-SELECT
-    N'sysadmin' AS role_or_permission,
-    CASE
-        WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1
-        THEN N'Yes'
-        ELSE N'No'
-    END AS check_status;
-"@
-        }
-
-        $permissionCommand = $connection.CreateCommand()
-        $permissionCommand.CommandText = $permissionSql
-        $permissionReader = $permissionCommand.ExecuteReader()
-
-        $rows = New-Object System.Collections.Generic.List[object]
-
-        while ($permissionReader.Read()) {
-            $roleOrPermission = ''
-            $checkStatus = ''
-
-            if ($permissionReader['role_or_permission'] -ne [DBNull]::Value) {
-                $roleOrPermission = [string]$permissionReader['role_or_permission']
-            }
-
-            if ($permissionReader['check_status'] -ne [DBNull]::Value) {
-                $checkStatus = [string]$permissionReader['check_status']
-            }
-
-            $rows.Add([pscustomobject]@{
-                RoleOrPermission = $roleOrPermission
-                CheckStatus      = $checkStatus
-            }) | Out-Null
-        }
-
-        $permissionReader.Close()
-
-        $insufficientRows = @($rows | Where-Object { $_.CheckStatus -ne 'Yes' })
-
-        return [pscustomobject]@{
-            ExecutionLogin        = $executionLogin
-            SqlServerVersion      = $sqlServerVersion
-            ProductVersion        = $productVersion
-            MajorVersion          = $majorVersion
-            Rows                  = [object[]]$rows.ToArray()
-            InsufficientRows      = [object[]]$insufficientRows
-            HasInsufficientAccess = ($insufficientRows.Count -gt 0)
-        }
-    }
-    finally {
-        if ($connection.State -ne [System.Data.ConnectionState]::Closed) {
-            $connection.Close()
-        }
-
-        $connection.Dispose()
-    }
+    $connectionString=Build-TestConnectionString $InputObject
+    if($InputObject.AuthMethod -eq 'SQL'){
+        $InputObject.Password.MakeReadOnly();$credential=New-Object System.Data.SqlClient.SqlCredential($InputObject.Username,$InputObject.Password)
+        $connection=New-Object System.Data.SqlClient.SqlConnection($connectionString,$credential)
+    }else{$connection=New-Object System.Data.SqlClient.SqlConnection($connectionString)}
+    try{
+        $connection.Open();$caps=Get-SqlSafeServerCapabilities $connection -AllowInconclusive
+        $skip=@($InputObject.SkipChecks)
+        $platform=if($InputObject.AwsRdsCompat -or $InputObject.Platform -eq 'AwsRds'){'AwsRds'}else{'SQLServer'}
+        if($platform -eq 'AwsRds'){$skip+='046'}
+        Get-SqlSafePermissionProfile -Capabilities $caps -SkipCheckIds $skip -Platform $platform
+    }finally{$connection.Dispose()}
 }
 
 function Format-SqlPermissionCheckMessage {
-    param(
-        [Parameter(Mandatory)]$PermissionResult
-    )
-
-    $lines = New-Object System.Collections.Generic.List[string]
-
-    $lines.Add(("Connected as: {0}" -f $PermissionResult.ExecutionLogin)) | Out-Null
-    $lines.Add(("SQL Server version: {0}" -f $PermissionResult.SqlServerVersion)) | Out-Null
-    $lines.Add("") | Out-Null
-    $lines.Add("Permission check results:") | Out-Null
-
-    foreach ($row in @($PermissionResult.Rows)) {
-        $lines.Add(("{0}: {1}" -f $row.RoleOrPermission, $row.CheckStatus)) | Out-Null
-    }
-
-    if($PermissionResult.PSObject.Properties['Notes'] -and -not [string]::IsNullOrWhiteSpace([string]$PermissionResult.Notes)){
-        $lines.Add('') | Out-Null
-        $lines.Add([string]$PermissionResult.Notes) | Out-Null
-    }
-
-    if ($PermissionResult.HasInsufficientAccess) {
-        $lines.Add("") | Out-Null
-        $lines.Add("WARNING: Permissions do not appear sufficient to run the assessment.") | Out-Null
-    }
-    else {
-        $lines.Add("") | Out-Null
-        $lines.Add("Permission check passed.") | Out-Null
-    }
-
+    param([Parameter(Mandatory)]$PermissionResult)
+    $lines=[Collections.Generic.List[string]]::new()
+    $lines.Add(('Connected as: '+$PermissionResult.ExecutionLogin));$lines.Add(('SQL Server version: '+$PermissionResult.SqlServerVersion));$lines.Add('')
+    foreach($row in @($PermissionResult.Rows)){$lines.Add(('{0}: {1}' -f $row.RoleOrPermission,$row.CheckStatus))}
+    $lines.Add('')
+    $lines.Add($(if($PermissionResult.HasInsufficientAccess){'Permission check failed. Required access was not confirmed.'}else{'Permission check passed.'}))
+    if($PermissionResult.PSObject.Properties['Notes'] -and $PermissionResult.Notes){$lines.Add('');$lines.Add([string]$PermissionResult.Notes)}
     return ($lines -join [Environment]::NewLine)
 }
 
@@ -1528,32 +1736,9 @@ function Format-ServerName {
 }
 
 function Get-SqlServiceLoginExclusions {
-    param([string]$SqlInstance)
-
-    $instanceName = $null
-
-    if (-not [string]::IsNullOrWhiteSpace($SqlInstance)) {
-        $target = ([string]$SqlInstance).Trim()
-        $target = $target -replace '^(?i)(tcp|np|lpc):', ''
-        $target = ($target -split ',')[0].TrimEnd()
-
-        $segments = $target.Split('\')
-        if ($segments.Count -gt 1 -and -not [string]::IsNullOrWhiteSpace($segments[1])) {
-            $instanceName = $segments[1].Trim()
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($instanceName)) {
-        return @(
-            'NT SERVICE\MSSQLSERVER'
-            'NT SERVICE\SQLSERVERAGENT'
-        )
-    }
-
-    return @(
-        ('NT SERVICE\MSSQL${0}' -f $instanceName)
-        ('NT SERVICE\SQLAGENT${0}' -f $instanceName)
-    )
+    param([string]$SqlInstance,[string[]]$ServiceAccounts=@())
+    # SqlInstance is retained for caller compatibility. Connection spelling is not server identity.
+    @($ServiceAccounts | Where-Object {-not [string]::IsNullOrWhiteSpace($_)} | Select-Object -Unique)
 }
 function Get-Check026PermissionExclusions {
     return @(
@@ -1676,6 +1861,23 @@ function Resolve-SkipChecks {
     return [string[]]$resolved.ToArray()
 }
 
+function Get-AssessmentSqlBatchCheckIds {
+    param([Parameter(Mandatory=$true)][string]$SqlBatch)
+
+    $ids = New-Object System.Collections.Generic.List[string]
+    foreach ($match in [regex]::Matches($SqlBatch, "(?i)(?:N)?(?<Quote>''|')(?<CheckId>\d{1,3})\k<Quote>\s+AS\s+\[(?:Check\s*ID|CheckID)\]")) {
+        $id = Normalize-CheckId $match.Groups['CheckId'].Value
+        if (-not $ids.Contains($id)) { $ids.Add($id) }
+    }
+    if ($ids.Count -eq 0) {
+        foreach ($match in [regex]::Matches($SqlBatch, '(?i)@Check(?<CheckId>\d{1,3})\b')) {
+            $id = Normalize-CheckId $match.Groups['CheckId'].Value
+            if (-not $ids.Contains($id)) { $ids.Add($id) }
+        }
+    }
+    return [string[]]$ids.ToArray()
+}
+
 function Remove-SkippedAssessmentSqlBatches {
     param(
         [Parameter(Mandatory = $true)]
@@ -1694,27 +1896,22 @@ function Remove-SkippedAssessmentSqlBatches {
     foreach ($batch in $batches) {
         if ([string]::IsNullOrWhiteSpace($batch)) { continue }
 
-        $batchCheckIds = New-Object System.Collections.Generic.List[string]
-        $matches = [System.Text.RegularExpressions.Regex]::Matches(
-            $batch,
-            "(?i)(?:N)?'(?<CheckId>\d{1,3})'\s+AS\s+\[(?:Check\s*ID|CheckID)\]"
-        )
-
-        foreach ($match in $matches) {
-            $checkId = Normalize-CheckId $match.Groups['CheckId'].Value
-            if ([string]::IsNullOrWhiteSpace($checkId)) { continue }
-            if (-not $batchCheckIds.Contains($checkId)) {
-                $batchCheckIds.Add($checkId) | Out-Null
-            }
-        }
+        $batchCheckIds = @(Get-AssessmentSqlBatchCheckIds -SqlBatch $batch)
 
         if ($batchCheckIds.Count -eq 0) {
             $keptBatches.Add($batch.Trim()) | Out-Null
             continue
         }
 
-        $remainingIds = @($batchCheckIds.ToArray() | Where-Object { $_ -notin $normalizedSkipCheckIds })
+        $remainingIds = @($batchCheckIds | Where-Object { $_ -notin $normalizedSkipCheckIds })
         if ($remainingIds.Count -gt 0) {
+            # Owner checks share collection SQL; omit only the skipped result block.
+            $batch = [regex]::Replace($batch,
+                '(?ms)^-- SQLSAFE_CHECK_BEGIN:(?<CheckId>\d{3})[^\r\n]*\r?\n.*?^-- SQLSAFE_CHECK_END:\k<CheckId>[^\r\n]*',
+                [System.Text.RegularExpressions.MatchEvaluator]{ param($match)
+                    if ($match.Groups['CheckId'].Value -in $normalizedSkipCheckIds) { return '' }
+                    return $match.Value
+                })
             $keptBatches.Add($batch.Trim()) | Out-Null
         }
     }
@@ -1889,10 +2086,12 @@ function Get-SqlDefinedChecks {
 function Get-OutcomeBadgeHtml {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Outcome
+        [string]$Outcome,
+        [string]$DisplayLabel
     )
 
-    return "<span class='badge outcome-$Outcome'>$Outcome</span>"
+    if([string]::IsNullOrEmpty($DisplayLabel)){$DisplayLabel=$Outcome}
+    return "<span class='badge outcome-$Outcome'>$([Net.WebUtility]::HtmlEncode($DisplayLabel))</span>"
 }
 
 function Get-ChecksProgressHtml {
@@ -1916,15 +2115,114 @@ function Get-ChecksProgressHtml {
 "@
 }
 
+function Get-OutcomeSummaryPanelHtml {
+    # One Outcome Summary panel for every report type; values are filled client-side by updateVisuals().
+    return @'
+<div class="visuals-panel visuals-panel-summary">
+    <div class="visuals-head">
+        <div class="visuals-title">Outcome Summary</div>
+        <div class="visuals-sub"><span class="js-core-count">0</span> core security controls scored. Informational items give context and are not scored.</div>
+    </div>
+    <div class="outcome-tiles">
+        <div class="outcome-tile outcome-tile-FAIL"><span class="badge outcome-FAIL">FAIL</span><span class="outcome-tile-value" id="tile-fail-value">0</span><span class="outcome-tile-hint">Prompt attention required</span></div>
+        <div class="outcome-tile outcome-tile-WARNING"><span class="badge outcome-WARNING">WARNING</span><span class="outcome-tile-value" id="tile-warning-value">0</span><span class="outcome-tile-hint">Review and likely remediate</span></div>
+        <div class="outcome-tile outcome-tile-OBSERVE"><span class="badge outcome-OBSERVE">OBSERVE</span><span class="outcome-tile-value" id="tile-observe-value">0</span><span class="outcome-tile-hint">Review or monitor</span></div>
+        <div class="outcome-tile outcome-tile-PASS"><span class="badge outcome-PASS">PASS</span><span class="outcome-tile-value" id="tile-pass-value">0</span><span class="outcome-tile-hint">Expected rule met</span></div>
+        <div class="outcome-tile outcome-tile-INFO"><span class="badge outcome-INFO">INFO</span><span class="outcome-tile-value" id="tile-info-value">0</span><span class="outcome-tile-hint">Context only, not scored</span></div>
+    </div>
+    <div class="stack-bar" id="outcomeStackBar" role="img" aria-label="Share of core security controls by outcome"></div>
+    <div class="stack-caption"><span>Share of core security controls, worst outcome first</span><span class="stack-headline" id="outcomeHeadline"></span></div>
+</div>
+'@
+}
+
+function Get-OutcomeLegendHtml {
+    return @'
+    <div class='outcome-definitions'>
+        <div class='outcome-definition'><span class='outcome-definition-label outcome-FAIL'>FAIL</span><span>Clear security risk. Prompt attention required.</span></div>
+        <div class='outcome-definition'><span class='outcome-definition-label outcome-WARNING'>WARNING</span><span>Security-relevant finding. Review and likely remediate.</span></div>
+        <div class='outcome-definition'><span class='outcome-definition-label outcome-OBSERVE'>OBSERVE</span><span>Review or monitor. Impact depends on environment.</span></div>
+        <div class='outcome-definition'><span class='outcome-definition-label outcome-PASS'>PASS</span><span>The assessed condition met the expected rule.</span></div>
+        <div class='outcome-definition'><span class='outcome-definition-label outcome-INFO'>INFO</span><span>Context only. Not a security finding.</span></div>
+    </div>
+'@
+}
+
+function Get-SqlSafeScopePanelHtml {
+    # Closing scope statement for the selected target platform.
+    param([ValidateSet('SQLServer','AwsRds','AzureSQLDatabase')][string]$Platform = 'SQLServer')
+    if($Platform -eq 'SQLServer'){
+        return @"
+<section class="notice-panel scope-panel" aria-label="Scope and limitations">
+    <div class="scope-title">Scope and limitations</div>
+    <p>Get-SqlSafe Community Edition for SQL Server evaluates a focused selection of key security controls and includes additional informational checks to provide context about the SQL Server environment.</p>
+    <p>The results reflect the specific security indicators evaluated. Even when no issues are identified, other security risks may exist, particularly involving impersonation, SQL Agent, linked servers, service accounts, backups, operating-system security, and platform-specific controls.</p>
+    <p>Sarpedon Quality Lab's comprehensive SQL Server Security Assessments go beyond these baseline checks, providing deeper analysis of database-level permissions and privilege escalation risks, OS-level security, account attribution, and lateral-movement paths: <a class="notice-link" href="https://sarpedonqualitylab.us/sql-server-security-assessment/" target="_blank" rel="noopener noreferrer"><strong>sarpedonqualitylab.us/sql-server-security-assessment</strong></a></p>
+</section>
+"@
+    }
+    switch ($Platform) {
+        'AwsRds' {
+            $platformText = 'This Get-SqlSafe Community Edition report evaluates a focused selection of security controls and provides additional informational checks for SQL Server on Amazon RDS. Because AWS manages portions of the server configuration, fewer checks apply than when assessing SQL Server on-premises or in a virtual machine.'
+            $surfaceText = 'The results reflect the specific security indicators evaluated. Additional risks may exist involving permissions and impersonation, SQL Agent, linked servers, backups, and AWS configuration, including network security groups, RDS parameter and option groups, and IAM permissions. These settings cannot all be assessed through a SQL connection alone.'
+        }
+        'AzureSQLDatabase' {
+            $platformText = 'This Get-SqlSafe Community Edition report evaluates a focused selection of security controls and provides additional informational checks for Azure SQL Database. Because Microsoft manages much of the server-level configuration, fewer checks apply than when assessing SQL Server on-premises or in a virtual machine.'
+            $surfaceText = 'The results reflect the specific security indicators evaluated. Additional risks may exist involving database permissions and impersonation, auditing configuration, network access and firewall rules, and Microsoft Entra authentication. Some of these settings are managed through the Azure control plane and cannot be fully assessed through a SQL connection alone.'
+        }
+    }
+    return @"
+<section class="notice-panel scope-panel" aria-label="Assessment Scope">
+    <div class="scope-title">Assessment Scope</div>
+    <p>$platformText</p>
+    <p>$surfaceText</p>
+</section>
+"@
+}
+
+function Get-SqlSafeEmptyDetailText {
+    param([string]$CheckId)
+    switch ($CheckId) {
+        '806' { return 'No configuration changes are outstanding at the time of the check.' }
+        '802' { return 'No contained availability groups were found at the time of the check.' }
+        default { return 'No detail rows returned for this check.' }
+    }
+}
+
+function Test-SqlSafeNoFindingPlaceholder {
+    param([string]$CheckId,[AllowEmptyCollection()][object[]]$Rows)
+    # Check 802 returns a single placeholder row when no contained availability group exists.
+    if ($CheckId -ne '802' -or @($Rows).Count -ne 1) { return $false }
+    $row = @($Rows)[0]
+    return [bool]($row.PSObject.Properties['AvailabilityGroupName'] -and ([string]$row.AvailabilityGroupName) -like 'No Contained Availability Groups found*')
+}
+
 function Convert-DataRowsToHtmlTable {
     param(
         [Parameter(Mandatory = $true)]
         [AllowEmptyCollection()]
-        [object[]]$Rows
+        [object[]]$Rows,
+        [string]$CheckId = ''
     )
 
-    if (-not $Rows -or $Rows.Count -eq 0) {
-        return "<div class='empty-detail'>No detail rows returned for this check.</div>"
+    if (-not $Rows -or $Rows.Count -eq 0 -or (Test-SqlSafeNoFindingPlaceholder -CheckId $CheckId -Rows $Rows)) {
+        return "<div class='empty-detail'>$(Get-SqlSafeEmptyDetailText -CheckId $CheckId)</div>"
+    }
+
+    # An evidence qualification that is identical on every row is shown once as a footnote
+    # below the table; each row keeps a short label that links to it.
+    $qualificationNote = ''
+    $qualificationLabel = ''
+    $qualificationNoteId = ''
+    $qualifiedRows = @($Rows | Where-Object { $_.PSObject.Properties['EvidenceQualification'] })
+    $qualificationTexts = @($qualifiedRows | ForEach-Object { [string]$_.EvidenceQualification } | Select-Object -Unique)
+    if ($qualifiedRows.Count -eq $Rows.Count -and $qualificationTexts.Count -eq 1 -and -not [string]::IsNullOrWhiteSpace($qualificationTexts[0])) {
+        $qualificationText = $qualificationTexts[0].Trim()
+        $qualificationLabel = 'See note'
+        if ($qualificationText -match '^([^.!?]{1,60})[.!?](\s|$)') { $qualificationLabel = $matches[1] }
+        $qualificationLabel = [System.Net.WebUtility]::HtmlEncode($qualificationLabel)
+        $qualificationNoteId = 'evidence-note-' + $(if ($CheckId) { $CheckId -replace '[^A-Za-z0-9]', '' } else { 'check' })
+        $qualificationNote = "<p class='evidence-note' id='$qualificationNoteId'><span class='evidence-note-mark'>*</span> $([System.Net.WebUtility]::HtmlEncode($qualificationText))</p>"
     }
 
     $excludeColumns = @(
@@ -1981,15 +2279,16 @@ function Convert-DataRowsToHtmlTable {
                 continue
             }
 
+            if ($qualificationNote -and [string]$columnName -eq 'EvidenceQualification') {
+                "<td class='evidence-qualification-cell'>$qualificationLabel <a class='footnote-ref' href='#$qualificationNoteId' title='See the note below the table'>*</a></td>"
+                continue
+            }
+
             if ($null -eq $value) {
                 $textValue = ''
             }
             elseif ($value -is [byte[]]) {
                 $bytes = $value
-                while ($bytes.Length -gt 0 -and $bytes[-1] -eq 0) {
-                    $bytes = $bytes[0..($bytes.Length - 2)]
-                }
-
                 if ($bytes.Length -eq 0) {
                     $textValue = ''
                 }
@@ -2019,6 +2318,7 @@ function Convert-DataRowsToHtmlTable {
         $($bodyRows -join "`r`n")
     </tbody>
 </table>
+$qualificationNote
 "@
 }
 
@@ -2052,6 +2352,10 @@ function Get-AwSqlRecommendationCellHtml {
     )
 
     if ($Outcome -eq 'PASS') {
+        return ""
+    }
+
+    if (Test-SqlSafeNoFindingPlaceholder -CheckId $CheckId -Rows $Rows) {
         return ""
     }
 
@@ -2166,6 +2470,46 @@ function Get-AwSqlRecommendationCellHtml {
     return $mainChartHtml
 }
 
+function Get-CheckEvidenceIssue {
+    param([string]$CheckId,[AllowEmptyCollection()][object[]]$Rows)
+
+    if($CheckId -eq '059' -and @($Rows|Where-Object {$_.PSObject.Properties['AuditCoverageStatus'] -and $_.AuditCoverageStatus -eq 'Unknown'}).Count){
+        return 'Audit coverage is incomplete. Runtime visibility or a configured filter prevents confirming coverage for one or more action groups. Confirmed missing groups remain findings.'
+    }
+    if ($CheckId -eq '003') {
+        $sample = Get-NumericValueFromColumn -Rows $Rows -ColumnName 'ConnectionSampleCount'
+        if ($null -eq $sample -or $sample -lt 10) {
+            return 'Not assessed. Fewer than 10 eligible workload connections were observed. Repeat the assessment during representative activity; the sample does not establish representative SQL authentication usage.'
+        }
+    }
+    if ($CheckId -eq '002') {
+        $mode = Get-NumericValueFromColumn -Rows $Rows -ColumnName 'IsIntegratedSecurityOnly'
+        if ($null -eq $mode -or $mode -notin @(0,1)) {
+            return 'Not assessed. SQL Server did not return a recognized authentication mode.'
+        }
+    }
+    if ($Rules.Contains($CheckId)) {
+        $rule = $Rules[$CheckId]
+        if ($rule.ContainsKey('Column') -and [string]$rule.Method -like 'threshold*') {
+            if ($null -eq (Get-NumericValueFromColumn -Rows $Rows -ColumnName ([string]$rule.Column))) {
+                return ('Not assessed. No usable {0} value was returned.' -f $rule.Column)
+            }
+        }
+    }
+    return ''
+}
+
+function Get-DatabaseCheckResult {
+    param([string]$CheckId,[string]$DatabaseName,[AllowEmptyCollection()][object[]]$Rows,[AllowEmptyCollection()][object[]]$EvidenceRows,[bool]$IsSkipped,[hashtable]$RecommendationLookup)
+    if($CheckId -in @('072','078') -and ($DatabaseName -cin @('master','model','msdb','tempdb') -or ($null -ne $script:OwnerExcludedDatabases -and $script:OwnerExcludedDatabases.Contains($DatabaseName)))){return [pscustomobject]@{IsExcluded=$true}}
+    if($IsSkipped){return [pscustomobject]@{Outcome='INFO';Rows=@();DisplayStatus='Skipped';CoverageComplete=$false;CoverageMessage=''}}
+    $coverage=Get-SqlSafeCollectionCoverage $CheckId $EvidenceRows $DatabaseName
+    $result=Get-SqlSafeEvidenceResult -CheckId $CheckId -Rows $Rows -Complete $coverage.Complete -RecommendationLookup $RecommendationLookup -Reason $coverage.Explanation
+    if(-not $coverage.Complete -and $Rows.Count -eq 0){if($CheckId -in @('072','078')){$result.DisplayStatus='Not evaluated'};$result.Rows=@([pscustomobject]@{Result=($(if($CheckId -in @('072','078')){'Not evaluated. '}else{'Not assessed. '})+$(if($coverage.Explanation){$coverage.Explanation}else{'This database was outside the confirmed collection scope.'}))})}
+    $result|Add-Member NoteProperty CoverageMessage $coverage.Explanation
+    $result
+}
+
 function Get-CheckOutcome {
     param(
         [Parameter(Mandatory = $true)]
@@ -2179,7 +2523,14 @@ function Get-CheckOutcome {
         [hashtable]$RecommendationLookup
     )
 
+    if($CheckId -eq '059' -and @($Rows | Where-Object {$_.PSObject.Properties['AuditCoverageStatus']}).Count){
+        if(@($Rows | Where-Object AuditCoverageStatus -eq 'Missing').Count){return 'FAIL'}
+        if(@($Rows | Where-Object AuditCoverageStatus -eq 'Unknown').Count){return 'INFO'}
+        return 'PASS'
+    }
     if (Test-IsInformationalOnlyCheck -CheckId $CheckId) { return 'INFO' }
+
+    if (Get-CheckEvidenceIssue -CheckId $CheckId -Rows $Rows) { return 'INFO' }
 
     if($CheckId -eq '004'){
         $sampleCount=Get-NumericValueFromColumn -Rows $Rows -ColumnName 'ConnectionSampleCount'
@@ -2222,7 +2573,7 @@ function Get-CheckOutcome {
 
         'threshold_max_stacked' {
             $value = Get-NumericValueFromColumn -Rows $Rows -ColumnName ([string]$rule.Column)
-            if ($null -eq $value) { return 'PASS' }
+            if ($null -eq $value) { return 'INFO' }
 
             $result = 'PASS'
 
@@ -2279,7 +2630,7 @@ function Get-CheckOutcome {
 
         'threshold_band_min' {
             $value = Get-FirstNumericValue -Rows $Rows
-            if ($null -eq $value) { return 'PASS' }
+            if ($null -eq $value) { return 'INFO' }
 
             $bands = @($rule.Bands | Sort-Object { [double]$_.Limit })
             foreach ($band in $bands) {
@@ -2370,7 +2721,7 @@ function Get-RowDatabaseName {
     if ($null -eq $Row) { return '' }
 
     if ($Row.PSObject.Properties['DatabaseName']) {
-        $databaseName = ([string]$Row.DatabaseName).Trim()
+        $databaseName = [string]$Row.DatabaseName
         if (-not [string]::IsNullOrWhiteSpace($databaseName)) {
             return $databaseName
         }
@@ -2383,7 +2734,7 @@ function Get-RowDatabaseName {
         if ($Row.AdditionalInfo -is [System.Xml.XmlNode]) {
             $databaseNode = $Row.AdditionalInfo.SelectSingleNode('/AdditionalInfo/DatabaseName')
             if ($null -ne $databaseNode -and -not [string]::IsNullOrWhiteSpace($databaseNode.InnerText)) {
-                return $databaseNode.InnerText.Trim()
+                return $databaseNode.InnerText
             }
         }
 
@@ -2393,7 +2744,7 @@ function Get-RowDatabaseName {
         $additionalInfoXml = [xml]$additionalInfoText
         $databaseNode = $additionalInfoXml.SelectSingleNode('/AdditionalInfo/DatabaseName')
         if ($null -ne $databaseNode -and -not [string]::IsNullOrWhiteSpace($databaseNode.InnerText)) {
-            return $databaseNode.InnerText.Trim()
+            return $databaseNode.InnerText
         }
     }
     catch {
@@ -2409,6 +2760,37 @@ function ConvertTo-SafeReportFilePart {
     $safeValue = if ([string]::IsNullOrWhiteSpace($Value)) { 'Unknown' } else { $Value }
     $safeValue = $safeValue -replace '\\', '$'
     $safeValue = $safeValue -replace '[<>:"/\|?*,]', '_'
+    return $safeValue
+}
+
+function Get-DatabaseReportNames {
+    param([object[]]$Items)
+
+    $names = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($item in $Items) {
+        foreach ($row in @($item.Rows)) {
+            $name = Get-RowDatabaseName -Row $row
+            if (-not [string]::IsNullOrWhiteSpace($name)) { [void]$names.Add($name) }
+        }
+    }
+    foreach ($name in $names) { $name }
+}
+
+function Select-DatabaseReportRows {
+    param([object[]]$Rows, [string]$DatabaseName)
+
+    foreach ($row in $Rows) {
+        if ([string]::Equals((Get-RowDatabaseName -Row $row), $DatabaseName, [StringComparison]::Ordinal)) { $row }
+    }
+}
+
+function ConvertTo-DatabaseReportFilePart {
+    param([string]$Value)
+
+    $safeValue = (ConvertTo-SafeReportFilePart -Value $Value) -replace '[\x00-\x1f]', '_'
+    $safeValue = $safeValue.TrimEnd([char[]]' .')
+    if ($safeValue.Length -gt 64) { $safeValue = $safeValue.Substring(0, 64) }
+    if ([string]::IsNullOrWhiteSpace($safeValue)) { $safeValue = 'Unknown' }
     return $safeValue
 }
 
@@ -2457,123 +2839,88 @@ function Get-CheckApplicability {
 
 
 function Get-ActionableChecks {
-    param(
-        [Parameter(Mandatory = $true)]
-        [object[]]$Items
-    )
-
-    return @($Items | Where-Object { $_.Outcome -ne 'INFO' })
+    param([Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Items)
+    return @($Items | Where-Object {(Test-SqlSafeSummaryEligible $_) -and $_.Outcome -ne 'INFO'})
 }function Invoke-AssessmentSqlClient {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ServerInstance,
-        [Parameter(Mandatory = $true)]
-        [string]$Database,
-        [Parameter(Mandatory = $true)]
-        [string]$SqlText,
-        [Parameter(Mandatory = $true)]
-        [ValidateSet('Windows','SQL')]
-        [string]$AuthMethod,
-        [string]$Username,
-        [System.Security.SecureString]$Password,
-        [ValidateSet('Optional','Mandatory')]
-        [string]$EncryptOption = 'Optional',
-        [bool]$TrustCert = $false
-    )
-
-    # Build connection string via SqlConnectionStringBuilder
-    $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-    $builder['Data Source']         = $ServerInstance
-    $builder['Initial Catalog']     = $Database
-    $builder['Application Name']    = 'SQL Server Security Assessment - Community Edition'
-    $builder['Connect Timeout']     = 30
-
-    switch ($EncryptOption) {
-        'Mandatory' { $builder['Encrypt'] = $true }
-        default     { $builder['Encrypt'] = $false }
-    }
-    $builder['TrustServerCertificate'] = $TrustCert
-
-    if ($AuthMethod -eq 'Windows') {
-        $builder['Integrated Security'] = $true
-        $credential = $null
-    }
-    else {
-        # SqlCredential requires the SecureString to be read-only
-        $Password.MakeReadOnly()
-        $credential = New-Object System.Data.SqlClient.SqlCredential($Username, $Password)
-    }
-
-    # Split SQL text on GO batch separators (case-insensitive, whole line)
-    $batches  = $SqlText -split '(?im)^\s*GO\s*$' |
-                    Where-Object { $_.Trim() -ne '' }
-
-    $connection = $null
-    $results    = [System.Collections.Generic.List[pscustomobject]]::new()
-
-    try {
-        if ($credential) {
-            $connection = New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString, $credential)
+    param([Parameter(Mandatory=$true)][string]$ServerInstance,[Parameter(Mandatory=$true)][string]$Database,
+        [Parameter(Mandatory=$true)][AllowEmptyString()][string]$SqlText,[ValidateSet('Windows','SQL')][string]$AuthMethod,
+        [string]$Username,[securestring]$Password,[ValidateSet('Optional','Mandatory')][string]$EncryptOption='Optional',
+        [bool]$TrustCert=$false,[scriptblock]$ConnectionFactory,[ValidateSet('SQLServer','AwsRds')][string]$Platform='SQLServer')
+    $script:RunState=New-SqlSafeRunState
+    $script:OwnerEligibleDatabases=$null
+    $script:OwnerExcludedDatabases=$null
+    if([string]::IsNullOrWhiteSpace($SqlText)){$script:LastServiceAccounts=@();return [object[]]@()}
+    $results=[Collections.Generic.List[object]]::new();$connection=$null
+    try{
+        if($ConnectionFactory){$connection=& $ConnectionFactory}
+        else{
+            $builder=New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+            $builder['Data Source']=$ServerInstance;$builder['Initial Catalog']=$Database
+            $builder['Application Name']='Get-SqlSafe Community Edition';$builder['Connect Timeout']=30
+            $builder['Encrypt']=($EncryptOption -eq 'Mandatory');$builder['TrustServerCertificate']=$TrustCert
+            if($AuthMethod -eq 'Windows'){$builder['Integrated Security']=$true;$connection=New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString)}
+            else{$Password.MakeReadOnly();$credential=New-Object System.Data.SqlClient.SqlCredential($Username,$Password);$connection=New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString,$credential)}
         }
-        else {
-            $connection = New-Object System.Data.SqlClient.SqlConnection($builder.ConnectionString)
-        }
-
         $connection.Open()
-
-        foreach ($batch in $batches) {
-            $command                = $connection.CreateCommand()
-            $command.CommandText    = $batch
-            $command.CommandTimeout = 120
-
-            $reader = $command.ExecuteReader()
-            try {
-                do {
-                    # Only process result sets that return rows (SELECT statements)
-                    if ($reader.FieldCount -gt 0 -and $reader.HasRows) {
-                        $columnNames = @(0..($reader.FieldCount - 1) | ForEach-Object { $reader.GetName($_) })
-
-                        while ($reader.Read()) {
-                            $row = [ordered]@{}
-                            foreach ($col in $columnNames) {
-                                $val = $reader[$col]
-                                $row[$col] = if ($val -is [System.DBNull]) { $null } else { $val }
-                            }
-                            $results.Add([pscustomobject]$row)
-                        }
-                    }
-                } while ($reader.NextResult())
-            }
-            finally {
-                $reader.Close()
-            }
+        $session=Invoke-SqlSafeReadRows $connection (Get-SqlSafeSessionInitialization) 30
+        if(-not $session.Succeeded){throw $session.Error}
+        if($script:AwsRdsCompat){$Platform='AwsRds'}
+        $capabilities=Get-SqlSafeServerCapabilities $connection
+        $script:LastCapabilities=$capabilities
+        $script:LastServiceAccounts=@()
+        if([string]$capabilities.Services -eq '1'){
+            $services=Invoke-SqlSafeReadRows $connection 'SELECT service_account FROM sys.dm_server_services;' 30
+            if($services.Succeeded){$script:LastServiceAccounts=@($services.Rows | ForEach-Object {[string]$_.service_account})}
+            else{$script:RunState.SqlFailures.Add([pscustomobject]@{CheckIds=@('010','800');Message=$services.Error.Message})}
         }
-    }
-    finally {
-        if ($null -ne $connection) { $connection.Close() }
-    }
-
-    return $results
+        foreach($batch in @($SqlText -split '(?im)^\s*GO\s*$' | Where-Object {$_ -match '\S'})){
+            $ids=@(Get-AssessmentSqlBatchCheckIds $batch)
+            $ineligible=@($ids|Where-Object {$Platform -eq 'SQLServer' -and $_ -in @('046','050','069','072') -and [string]$capabilities.Sysadmin -ne '1'})
+            foreach($id in $ineligible){
+                $reason='Not assessed. sysadmin membership is required for this selected check.'
+                $results.Add([pscustomobject]@{'Evidence Check ID'=$id;DatabaseName=$null;AssessmentStatus='Not assessed';CoverageComplete=$false;Details=$reason;ExecutionFailure=$false})
+                $script:RunState.CoverageGaps.Add([pscustomobject]@{CheckId=$id;Reason=$reason})
+                Write-Log ('Check '+$id+': '+$reason)
+            }
+            if($ineligible.Count){
+                $batch=Remove-SkippedAssessmentSqlBatches -SqlText $batch -SkipCheckIds $ineligible
+                if([string]::IsNullOrWhiteSpace($batch)){continue}
+                $ids=@(Get-AssessmentSqlBatchCheckIds $batch)
+                if(-not $ids.Count){continue}
+            }
+            $unavailable=@($ids | Where-Object {-not (Get-SqlSafeCheckCapability $_ $capabilities -Platform $Platform).Sufficient})
+            if($unavailable.Count){
+                foreach($id in $ids){
+                    $decision=Get-SqlSafeCheckCapability $id $capabilities -Platform $Platform
+                    $reason=if($decision.Sufficient){'Shared collection requires unavailable capabilities.'}else{$decision.Explanation}
+                    $results.Add([pscustomobject]@{'Evidence Check ID'=$id;DatabaseName=$null;AssessmentStatus='Not assessed';CoverageComplete=$false;Details=$reason;ExecutionFailure=$false})
+                    $script:RunState.CoverageGaps.Add([pscustomobject]@{CheckId=$id;Reason=$reason})
+                }
+                continue
+            }
+            $result=Invoke-SqlSafeReadRows $connection $batch 120
+            $batchRows=@($result.Rows)
+            if(@($batchRows|Where-Object {$_.PSObject.Properties['OwnerEvidenceType']}).Count){$batchRows=@(Convert-SqlSafeUserOwnerEvidence -Connection $connection -Rows $batchRows -CollectionSucceeded $result.Succeeded)}
+            if('050' -in $ids){$batchRows=@(Resolve-SqlSafeErrorLogRegistryRows -Connection $connection -Rows $batchRows)}
+            foreach($row in $batchRows){
+                $results.Add($row)
+                if($row.PSObject.Properties['ExecutionFailure'] -and $row.ExecutionFailure){$script:RunState.SqlFailures.Add([pscustomobject]@{CheckIds=@($row.'Evidence Check ID');Database=$row.DatabaseName;Message=$row.Details})}
+                if($row.PSObject.Properties['Evidence Check ID'] -and $row.PSObject.Properties['CoverageComplete'] -and -not $row.CoverageComplete){$script:RunState.CoverageGaps.Add([pscustomobject]@{CheckId=$row.'Evidence Check ID';Database=$row.DatabaseName;Reason=$row.Details})}
+            }
+            foreach($id in $ids){$results.Add([pscustomobject]@{'Evidence Check ID'=$id;DatabaseName=$null;AssessmentStatus=$(if($result.Succeeded){'Assessed'}else{'Execution failed'});CoverageComplete=$result.Succeeded;Details=$(if($result.Succeeded){''}else{$result.Error.Message});ExecutionFailure=(-not $result.Succeeded)})}
+            if(-not $result.Succeeded){$script:RunState.SqlFailures.Add([pscustomobject]@{CheckIds=$ids;Database=$Database;Message=$result.Error.Message})}
+        }
+    }finally{if($null -ne $connection){$connection.Close();$connection.Dispose()}}
+    [object[]]$results.ToArray()
 }
 
 
 
 function Get-Sha256HashFromAwsql {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Text
-    )
-
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-
-    try {
-        $hashBytes = $sha.ComputeHash($bytes)
-        return (($hashBytes | ForEach-Object { $_.ToString('x2') }) -join '')
-    }
-    finally {
-        $sha.Dispose()
-    }
+    param([Parameter(Mandatory=$true)][string]$Text)
+    $canonical=$Text.Replace("`r`n","`n").Replace("`r","`n")
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonical)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
 }
 
 Add-Type -AssemblyName System.Data
@@ -2583,7 +2930,7 @@ $EmbeddedAssessmentSql = @'
 /******************************************************************************
 * SQL Server Security Assessment - Community Edition
 * Logic & Engine by Andreas Wolter (MCSM)
-* Version:    2026.6
+* Version:    2026.7
 * Scope:      High-Level Security Indicators
 * License:    Sarpedon Community License (See LICENSE.md)
 * Resources:  https://www.SarpedonQualityLab.US/resources
@@ -2632,6 +2979,7 @@ WITH Connections AS
     FROM sys.dm_exec_connections
     WHERE protocol_type <> 'Database Mirroring'
       AND net_transport <> 'Shared memory'
+      AND session_id <> @@SPID
 )
 SELECT
     '003' AS [Check ID],
@@ -2652,6 +3000,7 @@ WITH Connections AS
     FROM sys.dm_exec_connections
     WHERE protocol_type <> 'Database Mirroring'
       AND net_transport <> 'Shared memory'
+      AND session_id <> @@SPID
 )
 SELECT
     '004' AS [Check ID],
@@ -3035,40 +3384,39 @@ FROM @ValidateLogins;
 
 GO
 
-DECLARE @NumberOfErrorLogs INT = NULL;
-DECLARE @RegReadResult INT = NULL;
-
+DECLARE @NumberOfErrorLogs int, @RegReadResult int, @RegistryError nvarchar(4000);
 BEGIN TRY
-    EXEC @RegReadResult = master.dbo.xp_instance_regread
-        @rootkey = 'HKEY_LOCAL_MACHINE',
-        @key = N'Software\Microsoft\MSSQLServer\MSSQLServer',
-        @value_name = N'NumErrorLogs',
-        @value = @NumberOfErrorLogs OUTPUT;
+    EXEC @RegReadResult=master.dbo.xp_instance_regread
+        @rootkey=N'HKEY_LOCAL_MACHINE', @key=N'Software\Microsoft\MSSQLServer\MSSQLServer',
+        @value_name=N'NumErrorLogs', @value=@NumberOfErrorLogs OUTPUT;
 END TRY
 BEGIN CATCH
-    SET @RegReadResult = -1;
-    SET @NumberOfErrorLogs = NULL;
+    SET @RegistryError=ERROR_MESSAGE(); SET @RegReadResult=-1;
 END CATCH;
-
-SELECT
-    '050' AS [Check ID],
-    CASE
-        WHEN @RegReadResult <> 0 OR @NumberOfErrorLogs IS NULL THEN 'Not set. Using default.'
-        ELSE 'custom'
-    END AS ErrorLogConfigurationSource,
-    CASE
-        WHEN @RegReadResult <> 0 OR @NumberOfErrorLogs IS NULL THEN 7
-        ELSE @NumberOfErrorLogs + 1
-    END AS NumberOfErrorLogs;
-
+SELECT '050' AS [Check ID],
+ CASE WHEN @RegReadResult=0 AND @NumberOfErrorLogs IS NOT NULL THEN 'Custom'
+      ELSE 'Unavailable' END AS ErrorLogConfigurationSource,
+ CASE WHEN @RegReadResult=0 AND @NumberOfErrorLogs IS NOT NULL THEN @NumberOfErrorLogs+1
+      ELSE NULL END AS NumberOfErrorLogs,
+ CASE WHEN @RegReadResult=0 AND @NumberOfErrorLogs IS NOT NULL THEN 'Observed'
+      ELSE 'Unknown' END AS RegistryReadStatus,
+ @RegistryError AS RegistryReadError;
+IF @RegistryError IS NOT NULL
+ SELECT '050' AS [Evidence Check ID], CONVERT(sysname,NULL) AS DatabaseName,
+ 'Execution failed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+ @RegistryError AS Details, CONVERT(bit,1) AS ExecutionFailure;
 
 GO
 
 IF CAST(LEFT(CAST(SERVERPROPERTY('ProductVersion') AS varchar(50)),
              CHARINDEX('.', CAST(SERVERPROPERTY('ProductVersion') AS varchar(50))) - 1) AS int) >= 10
 BEGIN
-    DECLARE @sql nvarchar(max) = N'
-    ;WITH AllAuditActions AS
+    DECLARE @sql nvarchar(max) = N'DECLARE @Runtime TABLE(audit_id int,status_desc nvarchar(60));
+IF HAS_PERMS_BY_NAME(NULL,NULL,''VIEW SERVER SECURITY STATE'')=1
+ OR (CONVERT(int,PARSENAME(CONVERT(varchar(50),SERVERPROPERTY(''ProductVersion'')),4))<16
+     AND HAS_PERMS_BY_NAME(NULL,NULL,''VIEW SERVER STATE'')=1)
+ INSERT @Runtime SELECT audit_id,status_desc FROM sys.dm_server_audit_status;
+;WITH AllAuditActions AS
     (
         SELECT ''AUDIT_CHANGE_GROUP'' AS AuditActionName UNION ALL
         SELECT ''DBCC_GROUP'' UNION ALL
@@ -3096,80 +3444,105 @@ BEGIN
     ),
     ConfiguredAuditDetails AS
     (
-        SELECT
-            sa.name AS AuditName,
-            sa.is_state_enabled AS AuditEnabled,
-            sas.name AS AuditSpecificationName,
-            sas.is_state_enabled AS SpecificationEnabled,
-            sasd.audit_action_name AS AuditActionName
+        SELECT sa.name AS AuditName, sa.is_state_enabled AS AuditEnabled,
+               sas.name AS AuditSpecificationName, sas.is_state_enabled AS SpecificationEnabled,
+               sasd.audit_action_name AS AuditActionName,
+               runtime.status_desc AS RuntimeState, sa.predicate AS FilterPredicate,
+               sa.on_failure_desc AS FailurePolicy
         FROM sys.server_audit_specifications AS sas
-        JOIN sys.server_audits AS sa
-            ON sas.audit_guid = sa.audit_guid
-        JOIN sys.server_audit_specification_details AS sasd
-            ON sas.server_specification_id = sasd.server_specification_id
+        JOIN sys.server_audits AS sa ON sas.audit_guid=sa.audit_guid
+        JOIN sys.server_audit_specification_details AS sasd ON sas.server_specification_id=sasd.server_specification_id
+        LEFT JOIN @Runtime AS runtime ON runtime.audit_id=sa.audit_id
     )
-    SELECT
-        ''059'' AS [Check ID],
-        aaa.AuditActionName AS AuditActionName,
-        CASE
-            WHEN cad.AuditActionName IS NULL THEN ''Not Covered''
-            WHEN cad.AuditEnabled = 0 AND cad.SpecificationEnabled = 0 THEN ''Covered but Audit AND Specification Disabled''
-            WHEN cad.AuditEnabled = 0 THEN ''Covered but Audit Disabled''
-            WHEN cad.SpecificationEnabled = 0 THEN ''Covered but Specification Disabled''
-        END AS AuditCoverageStatus,
-        (
-            SELECT
-                cad.AuditName,
-                cad.AuditEnabled,
-                cad.AuditSpecificationName,
-                cad.SpecificationEnabled
-            FOR XML PATH(''AdditionalInfo''), TYPE
-        ) AS AdditionalInfo
+    SELECT ''059'' AS [Check ID], aaa.AuditActionName,
+       CASE WHEN EXISTS(SELECT 1 FROM ConfiguredAuditDetails AS good
+                        WHERE good.AuditActionName=aaa.AuditActionName
+                          AND good.AuditEnabled=1 AND good.SpecificationEnabled=1
+                          AND good.RuntimeState=''STARTED''
+                          AND NULLIF(LTRIM(RTRIM(good.FilterPredicate)),N'''') IS NULL) THEN ''Covered''
+            WHEN EXISTS(SELECT 1 FROM ConfiguredAuditDetails AS uncertain
+                        WHERE uncertain.AuditActionName=aaa.AuditActionName
+                          AND uncertain.AuditEnabled=1 AND uncertain.SpecificationEnabled=1
+                          AND (uncertain.RuntimeState IS NULL
+                               OR (uncertain.RuntimeState=''STARTED'' AND NULLIF(LTRIM(RTRIM(uncertain.FilterPredicate)),N'''') IS NOT NULL))) THEN ''Unknown''
+            ELSE ''Missing'' END AS AuditCoverageStatus,
+       (SELECT cad.AuditName,cad.AuditSpecificationName,cad.AuditEnabled,cad.SpecificationEnabled,
+               cad.RuntimeState,cad.FilterPredicate,cad.FailurePolicy
+        FROM ConfiguredAuditDetails AS cad WHERE cad.AuditActionName=aaa.AuditActionName
+        FOR XML PATH(''Audit''),ROOT(''AdditionalInfo''),TYPE) AS AdditionalInfo
     FROM AllAuditActions AS aaa
-    LEFT JOIN ConfiguredAuditDetails AS cad
-        ON aaa.AuditActionName = cad.AuditActionName
-    WHERE cad.AuditActionName IS NULL
-       OR cad.AuditEnabled = 0
-       OR cad.SpecificationEnabled = 0
-    ORDER BY aaa.AuditActionName;
-    ';
+    ORDER BY aaa.AuditActionName;';
 
     EXEC sys.sp_executesql @sql;
 END;
 
 GO
 
-DECLARE @InstanceName NVARCHAR(128);
-DECLARE @RegPath NVARCHAR(400);
-DECLARE @AuditLevel INT;
+DECLARE @AuditLevel int, @AuditReadResult int, @AuditReadError nvarchar(4000);
+BEGIN TRY
+ EXEC @AuditReadResult=master.dbo.xp_instance_regread
+ @rootkey=N'HKEY_LOCAL_MACHINE', @key=N'SOFTWARE\Microsoft\MSSQLServer\MSSQLServer',
+ @value_name=N'AuditLevel', @value=@AuditLevel OUTPUT;
+END TRY
+BEGIN CATCH
+ SET @AuditReadError=ERROR_MESSAGE(); SET @AuditReadResult=-1;
+END CATCH;
+SELECT '069' AS [Check ID], CASE WHEN @AuditReadResult=0 THEN @AuditLevel ELSE NULL END AS AuditLevel,
+ CASE WHEN @AuditReadResult<>0 OR @AuditLevel IS NULL THEN 'Unknown'
+ WHEN @AuditLevel=0 THEN 'None' WHEN @AuditLevel=1 THEN 'Successful logins only'
+ WHEN @AuditLevel=2 THEN 'Failed logins only' WHEN @AuditLevel=3 THEN 'Both successful and failed logins' ELSE 'Unknown' END AS AuditLevelDescription,
+ CASE WHEN @AuditReadResult=0 AND @AuditLevel IS NOT NULL THEN 'Observed' ELSE 'Unknown' END AS RegistryReadStatus,
+ @AuditReadError AS RegistryReadError;
+IF @AuditReadError IS NOT NULL
+ SELECT '069' AS [Evidence Check ID], CONVERT(sysname,NULL) AS DatabaseName,
+ 'Execution failed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+ @AuditReadError AS Details, CONVERT(bit,1) AS ExecutionFailure;
 
-SET @InstanceName = CAST(SERVERPROPERTY('InstanceName') AS NVARCHAR(128));
+GO
 
-SET @RegPath = N'SOFTWARE\Microsoft\MSSQLServer\MSSQLServer';
+-- SQLSAFE_CHECK_BEGIN:072
+SELECT '072' AS [Check ID],'Scope' AS OwnerEvidenceType,
+ CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION')=1 OR HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY SECURITY DEFINITION')=1 OR (IS_SRVROLEMEMBER('securityadmin')=1 AND HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY LOGIN')=1) THEN 1 ELSE 0 END) AS FullMetadata,
+ CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE')=1 THEN 1 ELSE 0 END) AS FullInventory,
+ CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(N'sys.xp_logininfo',N'OBJECT',N'EXECUTE')=1 THEN 1 ELSE 0 END) AS CanLoginInfo,
+ CONVERT(nvarchar(128),SERVERPROPERTY('ComputerNamePhysicalNetBIOS')) AS MachineName;
+-- SQLSAFE_CHECK_END:072
+-- SQLSAFE_CHECK_BEGIN:078
+SELECT '078' AS [Check ID],'Scope' AS OwnerEvidenceType,
+ CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION')=1 OR HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY SECURITY DEFINITION')=1 OR (IS_SRVROLEMEMBER('securityadmin')=1 AND HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY LOGIN')=1) THEN 1 ELSE 0 END) AS FullMetadata,
+ CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DATABASE')=1 THEN 1 ELSE 0 END) AS FullInventory,
+ CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(N'sys.xp_logininfo',N'OBJECT',N'EXECUTE')=1 THEN 1 ELSE 0 END) AS CanLoginInfo,
+ CONVERT(nvarchar(128),SERVERPROPERTY('ComputerNamePhysicalNetBIOS')) AS MachineName;
+-- SQLSAFE_CHECK_END:078
+-- User-database owner checks use server metadata, independently of the dbo SID check.
+SELECT 'InventoryDatabase' AS OwnerEvidenceType,database_id AS DatabaseId,name AS DatabaseName,state_desc AS DatabaseState FROM sys.databases;
 
-EXEC master.dbo.xp_instance_regread
-    @rootkey = 'HKEY_LOCAL_MACHINE',
-    @key = @RegPath,
-    @value_name = 'AuditLevel',
-    @value = @AuditLevel OUTPUT;
+SELECT 'Database' AS OwnerEvidenceType,d.database_id AS DatabaseId,d.name AS DatabaseName,
+ d.state_desc AS DatabaseState,d.owner_sid AS OwnerSid,sp.principal_id AS OwnerPrincipalId,
+ sp.name AS OwnerName,sp.type AS OwnerType
+FROM sys.databases AS d
+LEFT JOIN sys.server_principals AS sp ON d.owner_sid=sp.sid
+WHERE d.database_id>4 AND d.name NOT IN(N'master',N'model',N'msdb',N'tempdb') AND d.state=0;
 
-SELECT
-    '069' AS [Check ID],
-    @AuditLevel AS AuditLevel,
-    CASE @AuditLevel
-                        WHEN 0 THEN 'None'
-                        WHEN 2 THEN 'Failed logins only'
-                        WHEN 1 THEN 'Successful logins only'
-                        WHEN 3 THEN 'Both successful and failed logins'
-                        ELSE 'Unknown'
-                     END AS AuditLevelDescription
-	;
+SELECT 'Principal' AS OwnerEvidenceType,principal_id AS PrincipalId,name AS PrincipalName,type AS PrincipalType
+FROM sys.server_principals;
+BEGIN TRY
+SELECT 'Role' AS OwnerEvidenceType,member_principal_id AS MemberId,role_principal_id AS RoleId
+FROM sys.server_role_members;
+END TRY
+BEGIN CATCH SELECT 'RoleUnavailable' AS OwnerEvidenceType; END CATCH;
+
+
+
+
+
 GO
 
 DECLARE @DatabaseOwners TABLE
 (
       dbname          sysname        NOT NULL
     , matched_owner   nvarchar(128)  NULL
+    , dbo_sid         varbinary(85)  NULL
 );
 
 DECLARE @PreparedOwners TABLE
@@ -3182,13 +3555,15 @@ DECLARE @PreparedOwners TABLE
     , server_principal_type            nvarchar(60)    NULL
     , db_owner_valid                   varchar(20)     NOT NULL
     , powerful_server_role_membership  varchar(30)     NULL
+    , dbo_sid                          varbinary(85)   NULL
+    , master_owner_sid                 varbinary(85)   NULL
 );
 
 DECLARE
       @dbname sysname
     , @dbstate_desc nvarchar(60)
     , @sql    nvarchar(max);
-DECLARE @SqlSafeExcludeModelDatabase bit = 0;
+
 
 DECLARE database_owner_cursor CURSOR LOCAL FAST_FORWARD FOR
 SELECT
@@ -3203,7 +3578,14 @@ WHERE databases.database_id > 4
   AND
   (
         dm_hadr_database_replica_states.database_id IS NULL
-        OR dm_hadr_database_replica_states.is_primary_replica = 1
+        OR EXISTS
+        (
+            SELECT 1
+            FROM sys.dm_hadr_availability_replica_states AS local_replica
+            WHERE local_replica.replica_id = dm_hadr_database_replica_states.replica_id
+              AND local_replica.is_local = 1
+              AND local_replica.role = 1
+        )
   )
 ORDER BY
     databases.name;
@@ -3212,12 +3594,32 @@ OPEN database_owner_cursor;
 
 FETCH NEXT FROM database_owner_cursor INTO @dbname, @dbstate_desc;
 
+DECLARE @V7Visibilityowners TABLE (Sufficient bit);
+DECLARE @V7Probeowners nvarchar(max);
 WHILE @@FETCH_STATUS = 0
 BEGIN
+    -- V7_DATABASE_COLLECTION_GUARD: a successful filtered catalog is not complete evidence.
+    BEGIN TRY
+        DELETE FROM @V7Visibilityowners;
+        SET @V7Probeowners = N'USE '+QUOTENAME(@dbname)+N'; SELECT CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW DEFINITION'')=1 OR HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW SECURITY DEFINITION'')=1 THEN 1 ELSE 0 END);';
+        IF HAS_DBACCESS(@dbname)=1
+            INSERT @V7Visibilityowners EXEC sys.sp_executesql @V7Probeowners;
+        IF NOT EXISTS(SELECT 1 FROM @V7Visibilityowners WHERE Sufficient=1)
+        BEGIN
+            SELECT e.CheckId AS [Evidence Check ID], @dbname AS DatabaseName,
+                   'Not assessed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+                   'Database access or complete database security-definition visibility was not confirmed.' AS Details,
+                   CONVERT(bit,0) AS ExecutionFailure
+            FROM (VALUES ('155')) AS e(CheckId);
+        END
+        ELSE
+        BEGIN
+
     SET @sql = N'
 SELECT
       @dbname AS dbname
     , SUSER_SNAME(dp.sid) AS matched_owner
+    , dp.sid AS dbo_sid
 FROM ' + QUOTENAME(@dbname) + N'.sys.database_principals AS dp
 WHERE dp.name = N''dbo'';
 ';
@@ -3228,12 +3630,36 @@ WHERE dp.name = N''dbo'';
         , N'@dbname sysname'
         , @dbname = @dbname;
 
+    SELECT evidence.CheckId AS [Evidence Check ID], @dbname AS DatabaseName,
+           'Assessed' AS AssessmentStatus
+    FROM (VALUES ('155')) AS evidence(CheckId);
+        END
+    END TRY
+    BEGIN CATCH
+        SELECT e.CheckId AS [Evidence Check ID], @dbname AS DatabaseName,
+               'Execution failed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+               ERROR_MESSAGE() AS Details, CONVERT(bit,1) AS ExecutionFailure
+        FROM (VALUES ('155')) AS e(CheckId);
+    END CATCH;
+
+
     FETCH NEXT FROM database_owner_cursor INTO @dbname, @dbstate_desc;
 END;
 
 CLOSE database_owner_cursor;
 DEALLOCATE database_owner_cursor;
 
+;WITH RoleClosure AS
+(
+ SELECT member_principal_id,role_principal_id,1 AS Depth,
+        CONVERT(varchar(max),'/' + CONVERT(varchar(12),member_principal_id)+'/'+CONVERT(varchar(12),role_principal_id)+'/') AS RolePath
+ FROM sys.server_role_members
+ UNION ALL
+ SELECT path.member_principal_id,parent.role_principal_id,path.Depth+1,
+        path.RolePath+CONVERT(varchar(12),parent.role_principal_id)+'/'
+ FROM RoleClosure AS path JOIN sys.server_role_members AS parent ON path.role_principal_id=parent.member_principal_id
+ WHERE path.Depth<32 AND path.RolePath NOT LIKE '%/'+CONVERT(varchar(12),parent.role_principal_id)+'/%'
+)
 INSERT INTO @PreparedOwners
 (
       database_id
@@ -3244,6 +3670,8 @@ INSERT INTO @PreparedOwners
     , server_principal_type
     , db_owner_valid
     , powerful_server_role_membership
+    , dbo_sid
+    , master_owner_sid
 )
 SELECT
       d.database_id
@@ -3253,60 +3681,27 @@ SELECT
     , dbo_src.matched_owner
     , sp.type_desc AS server_principal_type
     , CASE
-          WHEN dbo_src.matched_owner IS NULL THEN 'not valid (!)'
+          WHEN dbo_src.matched_owner IS NULL
+            OR dbo_src.dbo_sid IS NULL
+            OR d.owner_sid IS NULL
+            OR dbo_src.dbo_sid <> d.owner_sid
+            OR sp.principal_id IS NULL THEN 'not valid (!)'
           ELSE 'valid'
       END AS db_owner_valid
-    , CASE
-          WHEN srm.role_principal_id = 3  THEN 'sysadmin'
-          WHEN srm.role_principal_id = 4  THEN 'securityadmin'
-          WHEN srm.role_principal_id = 5  THEN 'serveradmin'
-          WHEN srm.role_principal_id = 6  THEN 'setupadmin'
-          WHEN srm.role_principal_id = 7  THEN 'processadmin'
-          WHEN srm.role_principal_id = 8  THEN 'diskadmin'
-          WHEN srm.role_principal_id = 9  THEN 'dbcreator'
-          WHEN srm.role_principal_id = 10 THEN 'bulkadmin'
-          ELSE NULL
-      END AS powerful_server_role_membership
+    , CASE WHEN EXISTS(SELECT 1 FROM RoleClosure WHERE member_principal_id=sp.principal_id AND role_principal_id=3) THEN 'sysadmin'
+           WHEN EXISTS(SELECT 1 FROM RoleClosure WHERE member_principal_id=sp.principal_id AND role_principal_id=4) THEN 'securityadmin'
+           ELSE NULL END AS powerful_server_role_membership
+    , dbo_src.dbo_sid
+    , d.owner_sid
 FROM @DatabaseOwners AS dbo_src
 LEFT JOIN sys.databases AS d
-    ON dbo_src.dbname COLLATE SQL_Latin1_General_CP1_CI_AS
-     = d.name COLLATE SQL_Latin1_General_CP1_CI_AS
+    ON dbo_src.dbname COLLATE DATABASE_DEFAULT
+     = d.name COLLATE DATABASE_DEFAULT
 LEFT JOIN sys.server_principals AS sp
     ON d.owner_sid = sp.sid
-LEFT JOIN sys.server_role_members AS srm
-    ON sp.principal_id = srm.member_principal_id;
+OPTION(MAXRECURSION 32);
 
-SELECT
-      '072' AS [Check ID]
-    , dbname AS DatabaseName
-    , principal_name AS OwnerName
-    , (
-        SELECT
-              server_principal_type AS [Principal_Type]
-            , db_owner_valid
-            , powerful_server_role_membership
-        FOR XML PATH('AdditionalInfo'), TYPE
-      ) AS AdditionalInfo
-FROM @PreparedOwners
-WHERE powerful_server_role_membership = 'sysadmin'
-  AND dbname NOT IN ('master', 'msdb', 'tempdb', 'model')
-ORDER BY database_id ASC;
-
-SELECT
-      '078' AS [Check ID]
-    , dbname AS DatabaseName
-    , principal_name AS OwnerName
-    , (
-        SELECT
-              server_principal_type AS [Principal_Type]
-            , db_owner_valid
-            , powerful_server_role_membership
-        FOR XML PATH('AdditionalInfo'), TYPE
-      ) AS AdditionalInfo
-FROM @PreparedOwners
-WHERE server_principal_type = 'WINDOWS_LOGIN'
-ORDER BY database_id ASC;
-
+-- SQLSAFE_CHECK_BEGIN:155
 SELECT
       '155' AS [Check ID]
     , dbname AS DatabaseName
@@ -3316,11 +3711,14 @@ SELECT
               server_principal_type AS [Principal_Type]
             , db_owner_valid
             , powerful_server_role_membership
+            , dbo_sid AS DatabaseDboSid
+            , master_owner_sid AS MasterOwnerSid
         FOR XML PATH('AdditionalInfo'), TYPE
       ) AS AdditionalInfo
 FROM @PreparedOwners
 WHERE db_owner_valid = 'not valid (!)'
 ORDER BY database_id ASC;
+-- SQLSAFE_CHECK_END:155
 
 GO
 
@@ -3364,7 +3762,14 @@ WHERE databases.database_id > 4
   AND
   (
         dm_hadr_database_replica_states.database_id IS NULL
-        OR dm_hadr_database_replica_states.is_primary_replica = 1
+        OR EXISTS
+        (
+            SELECT 1
+            FROM sys.dm_hadr_availability_replica_states AS local_replica
+            WHERE local_replica.replica_id = dm_hadr_database_replica_states.replica_id
+              AND local_replica.is_local = 1
+              AND local_replica.role = 1
+        )
   )
 ORDER BY
     databases.name;
@@ -3372,17 +3777,36 @@ ORDER BY
 OPEN db_cursor_113;
 FETCH NEXT FROM db_cursor_113 INTO @DatabaseName113, @DatabaseStateDesc113;
 
+DECLARE @V7Visibility113 TABLE (Sufficient bit);
+DECLARE @V7Probe113 nvarchar(max);
 WHILE @@FETCH_STATUS = 0
 BEGIN
+    -- V7_DATABASE_COLLECTION_GUARD: a successful filtered catalog is not complete evidence.
+    BEGIN TRY
+        DELETE FROM @V7Visibility113;
+        SET @V7Probe113 = N'USE '+QUOTENAME(@DatabaseName113)+N'; SELECT CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW DEFINITION'')=1 OR HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW SECURITY DEFINITION'')=1 THEN 1 ELSE 0 END);';
+        IF HAS_DBACCESS(@DatabaseName113)=1
+            INSERT @V7Visibility113 EXEC sys.sp_executesql @V7Probe113;
+        IF NOT EXISTS(SELECT 1 FROM @V7Visibility113 WHERE Sufficient=1)
+        BEGIN
+            SELECT e.CheckId AS [Evidence Check ID], @DatabaseName113 AS DatabaseName,
+                   'Not assessed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+                   'Database access or complete database security-definition visibility was not confirmed.' AS Details,
+                   CONVERT(bit,0) AS ExecutionFailure
+            FROM (VALUES ('113')) AS e(CheckId);
+        END
+        ELSE
+        BEGIN
+
     SET @Sql113 = N'
     SELECT
           ''113''
-        , ''' + REPLACE(@DatabaseName113, '''', '''''') + ''' AS DatabaseName
+        , @AssessedDatabaseName AS DatabaseName
         , roles.name AS DatabaseRoleName
         , roles.principal_id AS PrincipalId
         , (
             SELECT
-                  ''' + REPLACE(@DatabaseName113, '''', '''''') + ''' AS DatabaseName
+                  @AssessedDatabaseName AS DatabaseName
                 , roles.create_date
                 , roles.owning_principal_id
                 , owners.name
@@ -3399,7 +3823,19 @@ BEGIN
       AND roles.name <> ''public'';';
 
     INSERT INTO @Check113
-    EXEC sys.sp_executesql @Sql113;
+    EXEC sys.sp_executesql @Sql113, N'@AssessedDatabaseName sysname', @AssessedDatabaseName = @DatabaseName113;
+
+    SELECT '113' AS [Evidence Check ID], @DatabaseName113 AS DatabaseName,
+           'Assessed' AS AssessmentStatus;
+        END
+    END TRY
+    BEGIN CATCH
+        SELECT e.CheckId AS [Evidence Check ID], @DatabaseName113 AS DatabaseName,
+               'Execution failed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+               ERROR_MESSAGE() AS Details, CONVERT(bit,1) AS ExecutionFailure
+        FROM (VALUES ('113')) AS e(CheckId);
+    END CATCH;
+
 
     FETCH NEXT FROM db_cursor_113 INTO @DatabaseName113, @DatabaseStateDesc113;
 END
@@ -3432,12 +3868,19 @@ FROM sys.databases AS databases
 LEFT JOIN sys.dm_hadr_database_replica_states AS dm_hadr_database_replica_states
     ON dm_hadr_database_replica_states.database_id = databases.database_id
    AND dm_hadr_database_replica_states.is_local = 1
-WHERE databases.database_id > 4
+WHERE databases.database_id > 0
   AND databases.state_desc = N'ONLINE'
   AND
   (
         dm_hadr_database_replica_states.database_id IS NULL
-        OR dm_hadr_database_replica_states.is_primary_replica = 1
+        OR EXISTS
+        (
+            SELECT 1
+            FROM sys.dm_hadr_availability_replica_states AS local_replica
+            WHERE local_replica.replica_id = dm_hadr_database_replica_states.replica_id
+              AND local_replica.is_local = 1
+              AND local_replica.role = 1
+        )
   )
 ORDER BY
     databases.name;
@@ -3445,12 +3888,31 @@ ORDER BY
 OPEN db_cursor_130;
 FETCH NEXT FROM db_cursor_130 INTO @DatabaseName130, @DatabaseStateDesc130;
 
+DECLARE @V7Visibility130 TABLE (Sufficient bit);
+DECLARE @V7Probe130 nvarchar(max);
 WHILE @@FETCH_STATUS = 0
 BEGIN
+    -- V7_DATABASE_COLLECTION_GUARD: a successful filtered catalog is not complete evidence.
+    BEGIN TRY
+        DELETE FROM @V7Visibility130;
+        SET @V7Probe130 = N'USE '+QUOTENAME(@DatabaseName130)+N'; SELECT CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW DEFINITION'')=1 OR HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW SECURITY DEFINITION'')=1 THEN 1 ELSE 0 END);';
+        IF HAS_DBACCESS(@DatabaseName130)=1
+            INSERT @V7Visibility130 EXEC sys.sp_executesql @V7Probe130;
+        IF NOT EXISTS(SELECT 1 FROM @V7Visibility130 WHERE Sufficient=1)
+        BEGIN
+            SELECT e.CheckId AS [Evidence Check ID], @DatabaseName130 AS DatabaseName,
+                   'Not assessed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+                   'Database access or complete database security-definition visibility was not confirmed.' AS Details,
+                   CONVERT(bit,0) AS ExecutionFailure
+            FROM (VALUES ('130')) AS e(CheckId);
+        END
+        ELSE
+        BEGIN
+
     SET @Sql130 = N'
     SELECT
           ''130'' AS [Check ID]
-        , ' + QUOTENAME(@DatabaseName130, '''') + N' AS DatabaseName
+        , @AssessedDatabaseName AS DatabaseName
         , member.name AS MemberName
         , member.type_desc AS Principal_Type
         , (
@@ -3470,7 +3932,19 @@ BEGIN
       AND member.name <> ''dbo'';';
 
     INSERT INTO @Check130
-    EXEC sys.sp_executesql @Sql130;
+    EXEC sys.sp_executesql @Sql130, N'@AssessedDatabaseName sysname', @AssessedDatabaseName = @DatabaseName130;
+
+    SELECT '130' AS [Evidence Check ID], @DatabaseName130 AS DatabaseName,
+           'Assessed' AS AssessmentStatus;
+        END
+    END TRY
+    BEGIN CATCH
+        SELECT e.CheckId AS [Evidence Check ID], @DatabaseName130 AS DatabaseName,
+               'Execution failed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+               ERROR_MESSAGE() AS Details, CONVERT(bit,1) AS ExecutionFailure
+        FROM (VALUES ('130')) AS e(CheckId);
+    END CATCH;
+
 
     FETCH NEXT FROM db_cursor_130 INTO @DatabaseName130, @DatabaseStateDesc130;
 END
@@ -3506,6 +3980,7 @@ DECLARE @ContainedAvailabilityGroups129 TABLE
 
 DECLARE @DatabaseName129 sysname;
 DECLARE @DatabaseStateDesc129 nvarchar(60);
+DECLARE @DatabaseContainment129 tinyint;
 DECLARE @Sql129 nvarchar(max);
 
 /*
@@ -3537,6 +4012,7 @@ DECLARE db_cursor_129 CURSOR LOCAL FAST_FORWARD FOR
 SELECT
       databases.name
     , databases.state_desc
+    , databases.containment
 FROM sys.databases AS databases
 LEFT JOIN sys.dm_hadr_database_replica_states
     AS dm_hadr_database_replica_states
@@ -3551,7 +4027,7 @@ LEFT JOIN @ContainedAvailabilityGroups129
     AS contained_availability_groups
     ON contained_availability_groups.GroupId =
        availability_databases_cluster.group_id
-WHERE databases.database_id > 4
+WHERE databases.database_id > 0
   AND databases.state_desc = N'ONLINE'
 
   -- Exclude every database belonging to a contained AG,
@@ -3563,7 +4039,14 @@ WHERE databases.database_id > 4
   AND
   (
         dm_hadr_database_replica_states.database_id IS NULL
-        OR dm_hadr_database_replica_states.is_primary_replica = 1
+        OR EXISTS
+        (
+            SELECT 1
+            FROM sys.dm_hadr_availability_replica_states AS local_replica
+            WHERE local_replica.replica_id = dm_hadr_database_replica_states.replica_id
+              AND local_replica.is_local = 1
+              AND local_replica.role = 1
+        )
   )
 ORDER BY
     databases.name;
@@ -3571,10 +4054,29 @@ ORDER BY
 OPEN db_cursor_129;
 
 FETCH NEXT FROM db_cursor_129
-INTO @DatabaseName129, @DatabaseStateDesc129;
+INTO @DatabaseName129, @DatabaseStateDesc129, @DatabaseContainment129;
 
+DECLARE @V7Visibility129 TABLE (Sufficient bit);
+DECLARE @V7Probe129 nvarchar(max);
 WHILE @@FETCH_STATUS = 0
 BEGIN
+    -- V7_DATABASE_COLLECTION_GUARD: a successful filtered catalog is not complete evidence.
+    BEGIN TRY
+        DELETE FROM @V7Visibility129;
+        SET @V7Probe129 = N'USE '+QUOTENAME(@DatabaseName129)+N'; SELECT CONVERT(bit,CASE WHEN HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW DEFINITION'')=1 OR HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()),''DATABASE'',''VIEW SECURITY DEFINITION'')=1 THEN 1 ELSE 0 END);';
+        IF HAS_DBACCESS(@DatabaseName129)=1
+            INSERT @V7Visibility129 EXEC sys.sp_executesql @V7Probe129;
+        IF NOT EXISTS(SELECT 1 FROM @V7Visibility129 WHERE Sufficient=1)
+        BEGIN
+            SELECT e.CheckId AS [Evidence Check ID], @DatabaseName129 AS DatabaseName,
+                   'Not assessed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+                   'Database access or complete database security-definition visibility was not confirmed.' AS Details,
+                   CONVERT(bit,0) AS ExecutionFailure
+            FROM (VALUES ('129')) AS e(CheckId);
+        END
+        ELSE
+        BEGIN
+
     SET @Sql129 = N'
     SELECT
           ''129'' AS [Check ID]
@@ -3582,8 +4084,7 @@ BEGIN
         , database_principals.type_desc AS PrincipalType
         , (
             SELECT
-                  ' + QUOTENAME(@DatabaseName129, '''') + N'
-                    AS DatabaseName
+                  @AssessedDatabaseName AS DatabaseName
                 , database_principals.authentication_type_desc
                     AS AuthType
                 , database_principals.create_date
@@ -3595,15 +4096,31 @@ BEGIN
         ON database_principals.sid = server_principals.sid
     WHERE server_principals.sid IS NULL
       AND database_principals.type IN (''S'', ''U'', ''G'')
-      AND database_principals.authentication_type <> 0
+      -- Windows users/groups in non-contained databases also need a login path.
+      -- Contained Windows authentication cannot be distinguished by type alone.
+      AND (database_principals.authentication_type = 1
+           OR (database_principals.authentication_type = 3 AND @DatabaseContainment = 0))
       AND database_principals.name NOT IN
           (''dbo'', ''guest'', ''INFORMATION_SCHEMA'', ''sys'');';
 
     INSERT INTO @Check129
-    EXEC sys.sp_executesql @Sql129;
+    EXEC sys.sp_executesql @Sql129, N'@AssessedDatabaseName sysname, @DatabaseContainment tinyint',
+         @AssessedDatabaseName = @DatabaseName129, @DatabaseContainment = @DatabaseContainment129;
+
+    SELECT '129' AS [Evidence Check ID], @DatabaseName129 AS DatabaseName,
+           'Assessed' AS AssessmentStatus;
+        END
+    END TRY
+    BEGIN CATCH
+        SELECT e.CheckId AS [Evidence Check ID], @DatabaseName129 AS DatabaseName,
+               'Execution failed' AS AssessmentStatus, CONVERT(bit,0) AS CoverageComplete,
+               ERROR_MESSAGE() AS Details, CONVERT(bit,1) AS ExecutionFailure
+        FROM (VALUES ('129')) AS e(CheckId);
+    END CATCH;
+
 
     FETCH NEXT FROM db_cursor_129
-    INTO @DatabaseName129, @DatabaseStateDesc129;
+    INTO @DatabaseName129, @DatabaseStateDesc129, @DatabaseContainment129;
 END
 
 CLOSE db_cursor_129;
@@ -4000,8 +4517,8 @@ $Catalog = @(
     [pscustomobject]@{ 'Check ID' = '050'; SectionID = '16'; Section = 'Basic Security Audit Configuration Review' },
     [pscustomobject]@{ 'Check ID' = '059'; SectionID = '16'; Section = 'Basic Security Audit Configuration Review' },
     [pscustomobject]@{ 'Check ID' = '069'; SectionID = '16'; Section = 'Basic Security Audit Configuration Review' },
-    [pscustomobject]@{ 'Check ID' = '072'; SectionID = '14'; Section = 'Database Configuration Security' },
-    [pscustomobject]@{ 'Check ID' = '078'; SectionID = '14'; Section = 'Database Configuration Security' },
+    [pscustomobject]@{ 'Check ID' = '072'; SectionID = '14'; Section = 'Database Configuration Security'; AssessmentScope = 'OnlineUserDatabases' },
+    [pscustomobject]@{ 'Check ID' = '078'; SectionID = '14'; Section = 'Database Configuration Security'; AssessmentScope = 'OnlineUserDatabases' },
     [pscustomobject]@{ 'Check ID' = '079'; SectionID = '12'; Section = 'SQL Server Accounts security' },
     [pscustomobject]@{ 'Check ID' = '113'; SectionID = '15'; Section = 'Database User Accounts' },
     [pscustomobject]@{ 'Check ID' = '123'; SectionID = '14'; Section = 'Database Configuration Security' },
@@ -4092,17 +4609,17 @@ The OLE Automation Procedures setting allows Transact-SQL code to instantiate CO
     '050' = [pscustomobject]@{ CheckName = 'Number of Error Logs kept'; Recommendation = @'
 Fewer than 30 SQL Server error logs are being retained. Increase the setting to 90 to improve the available history for security investigations, troubleshooting, and forensic review. In practice, there is no downside for having one ErrorLog per day with 90 days history.
 '@.Trim(); ReferenceTitle = ''; ReferenceUrl = ''; ReferenceTitle2 = ''; ReferenceUrl2 = '' }
-    '072' = [pscustomobject]@{ CheckName = 'Database Owner sysadmin'; Recommendation = @'
-Some databases are owned by logins with sysadmin privileges. This can be abused by users with elevated permissions within the database to escalate privileges to the server level and should therefore be avoided. Use a dedicated, low-privileged login as the database owner instead. If using sa as a consistently available owner, ensure the associated risks are fully understood - especially in combination with settings such as TRUSTWORTHY or features that execute code as the database owner.
+    '072' = [pscustomobject]@{ CheckName = 'User Database Owner sysadmin'; Recommendation = @'
+Review online user databases whose owners have proven effective sysadmin membership, including membership through Windows permission paths. Privileged code inside a user database can interact with server privileges, especially with TRUSTWORTHY or execution as owner. Prefer a dedicated, appropriately restricted and consistently available owner for each user database. This recommendation does not prescribe changing system-database owners.
 '@.Trim(); ReferenceTitle = 'SQL Server Database Ownership: survey results & recommendations'; ReferenceUrl = 'https://andreas-wolter.com/en/sql-server-database-ownership-survey-results-recommendations/'; ReferenceTitle2 = ''; ReferenceUrl2 = '' }
-    '078' = [pscustomobject]@{ CheckName = 'Database Owner Windows Account'; Recommendation = @'
-Some databases are owned by Windows accounts. This can cause issues after restores to different servers or if the associated login is removed, and it often indicates weaknesses in database deployment processes. Ensure that all databases are owned by a consistently available account on every server.
+    '078' = [pscustomobject]@{ CheckName = 'User Database Owner Windows Account'; Recommendation = @'
+Review online user databases owned by Windows users or groups. Ownership depends on account availability, domain connectivity and portability when restoring or moving a user database. Use a consistently available owner appropriate to the user database and its deployment process. This warning is independent of sysadmin membership and does not prescribe changing system-database owners.
 '@.Trim(); ReferenceTitle = 'SQL Server Database Ownership: survey results & recommendations'; ReferenceUrl = 'https://andreas-wolter.com/en/sql-server-database-ownership-survey-results-recommendations/'; ReferenceTitle2 = ''; ReferenceUrl2 = '' }
     '123' = [pscustomobject]@{ CheckName = 'Databases with AUTO_CLOSE setting on'; Recommendation = @'
 The assessment identified databases with AUTO_CLOSE enabled. This setting can negatively impact performance by causing frequent resource initialization and may contribute to instability or enable denial-of-service scenarios. It should not be used on server systems and is only appropriate for limited use cases such as single-user or desktop environments.
 '@.Trim(); ReferenceTitle = ''; ReferenceUrl = ''; ReferenceTitle2 = ''; ReferenceUrl2 = '' }
     '129' = [pscustomobject]@{ CheckName = 'Orphaned Database Users'; Recommendation = @'
-The assessment identified orphaned database users without a corresponding login. Review and remove or remap these users to reduce administrative overhead and prevent confusion or unintended permission issues. Orphaned users can also introduce risks such as privilege takeover and non-repudiation by misusing their identities.
+The assessment identified database users without a corresponding server login. Review SQL users for orphaned mappings. For Windows users and groups in non-contained databases, verify group-based login paths before deciding that the user is orphaned. Contained SQL users, users without logins, and Windows principals in contained databases are excluded. Remove or remap users only after confirming their intended access.
 '@.Trim(); ReferenceTitle = ''; ReferenceUrl = ''; ReferenceTitle2 = ''; ReferenceUrl2 = '' }
     '130' = [pscustomobject]@{ CheckName = 'Db_owner database role members'; LevelOfEffort = 'Low'; Recommendation = @'
 Review membership in db_owner and remove accounts that do not require full control over the database. For most users and applications, narrower role assignments such as db_datareader and db_datawriter are sufficient.
@@ -4116,8 +4633,8 @@ Members are not sysadmin, but can elevate to it through this role's privileges. 
     '015' = [pscustomobject]@{ CheckName = 'Powerful server role membership individual accounts'; Recommendation = @'
 Individual user accounts were found assigned to powerful server roles. Avoid assigning such privileges directly to personal accounts. Instead, use centrally managed Windows groups to reduce the risk of orphaned logins and improve access governance.
 '@.Trim(); ReferenceTitle = ''; ReferenceUrl = ''; ReferenceTitle2 = ''; ReferenceUrl2 = '' }
-    '026' = [pscustomobject]@{ CheckName = 'Server permissions granted to Logins'; Recommendation = @'
-The assessment identified individual accounts with server-level permissions. Avoid assigning such permissions directly to personal accounts. Instead, use centrally managed Windows groups to improve governance, simplify access control, and reduce the risk of orphaned logins.
+    '026' = [pscustomobject]@{ CheckName = 'Server permissions granted to principals'; Recommendation = @'
+Review the server-level permissions granted to each listed principal. These principals may be individual logins, groups, or server roles. Retain only permissions required for the intended purpose; prefer centrally managed groups or appropriately scoped roles for individual access. Group or role assignment alone does not establish that a grant is safe or inappropriate.
 '@.Trim(); ReferenceTitle = ''; ReferenceUrl = ''; ReferenceTitle2 = ''; ReferenceUrl2 = '' }
     '027' = [pscustomobject]@{ CheckName = 'Custom server roles without members'; Recommendation = @'
 The assessment identified custom server roles without any members. Review these roles and remove those that are no longer required to reduce clutter and maintain a clear and manageable security model.
@@ -4152,51 +4669,48 @@ $EmbeddedDetailsTemplateHtml = @'
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="sqlaw" content="2026sql04">
-<title>SQL Server Security Assessment Community Edition</title>
+<title>{TARGET_SERVER} - SQL Server Security Assessment - {REPORT_DATE}</title>
 <style>
 body{font-family:Segoe UI, Arial, sans-serif;background:#f4f7f6;margin:40px;color:#333;}
 .page{max-width:1200px;margin:0 auto;min-height:calc(100vh - 80px);display:flex;flex-direction:column;}
 
 .report-header{margin-bottom:20px;padding:0;}
+.report-note-block{margin:0 0 20px;padding:12px 16px;background:#f4f7fa;border-left:3px solid #7c8c9a;overflow-wrap:anywhere}.report-note-block p{margin:0}.report-note-label{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:#667085;margin-bottom:4px}.report-note-text{color:#1f2937}.report-note-author{margin-top:5px!important;color:#52606d;font-size:.85rem}
 .title-block{display:flex;flex-direction:column;gap:4px;}
 h1{margin:0;color:#2c3e50;font-size:2rem;line-height:1.1;}
 .header-subtitle{font-size:.98rem;color:#6b7280;font-weight:500;}
 
 .exec-header-box{display:flex;flex-direction:column;gap:14px;margin-bottom:20px;}
-.meta-strip{display:flex;flex-wrap:nowrap;gap:10px;margin:0;width:100%}
+.meta-strip{display:flex;flex-wrap:nowrap;align-items:stretch;gap:10px;margin:0;width:100%}
 .meta-box{background:#f8f9fb;border:1px solid #e7eaee;border-radius:10px;padding:10px 12px;min-width:0;flex:1 1 0}
 .meta-title{font-size:11px;text-transform:uppercase;color:#667085;margin-bottom:4px}
 .meta-title-sub{margin-top:8px;padding-top:8px;border-top:1px solid #e7eaee}
 .meta-value{font-size:14px;font-weight:600;color:#1f2937;word-break:break-word;overflow-wrap:anywhere}
+.meta-sub{font-size:12px;color:#6b7280;margin-top:4px}
 
 .visuals-panel,.controls,.detail-section,.category-summary-panel{background:white;box-shadow:0 2px 5px rgba(0,0,0,0.1);}
 .visuals-panel{margin-bottom:20px;padding:16px;page-break-inside:avoid;break-inside:avoid;}
 .visuals-title{font-size:1rem;font-weight:700;color:#2c3e50;margin:0 0 14px 0;}
 
-.chart-row{display:flex;align-items:flex-end;gap:14px;min-height:250px;}
-.chart-bars{display:flex;align-items:flex-end;gap:18px;flex:1;min-height:220px;padding:10px 6px 0 6px;border-bottom:1px solid #d9e2ea;}
-.chart-bar-wrap{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:8px;min-width:90px;flex:1;}
-.chart-track{position:relative;width:100%;max-width:100px;height:160px;background:#eef2f6;border-radius:14px 14px 0 0;overflow:hidden;display:flex;align-items:flex-end;}
-.chart-bar{position:relative;width:100%;min-height:0;border-radius:14px 14px 0 0;}
-.chart-bar-pct-inside{position:absolute;left:50%;top:8px;transform:translateX(-50%);font-size:.82rem;font-weight:700;line-height:1;color:#fff;white-space:nowrap;pointer-events:none;text-shadow:0 1px 1px rgba(0,0,0,.25);}
-.chart-bar-pct-inside.dark-text{color:#212529;text-shadow:none;}
-.chart-label{font-size:.85rem;color:#5b6b79;font-weight:700;text-align:center;letter-spacing:.02em;}
-.chart-bar.outcome-PASS{background:#28a745;}
-.chart-bar.outcome-OBSERVE{background:#0ea5e9;}
-.chart-bar.outcome-WARNING{background:#ffc107;}
-.chart-bar.outcome-FAIL{background:#dc3545;}
-
-.visuals-panel-compact{padding:14px 16px;}
-.outcome-tiles{display:flex;flex-wrap:wrap;gap:10px;}
-.outcome-tile{display:flex;align-items:baseline;gap:10px;border:1px solid transparent;border-radius:8px;padding:10px 16px;color:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
-.outcome-tile-label{font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:inherit;}
-.outcome-tile-value{font-size:1.15rem;font-weight:700;color:inherit;}
-.outcome-tile-PASS{background:#28a745;border-color:#248a3d;}
-.outcome-tile-OBSERVE{background:#0ea5e9;border-color:#0b8ec9;}
-.outcome-tile-WARNING{background:#ffc107;border-color:#d9a406;color:#212529;}
-.outcome-tile-FAIL{background:#dc3545;border-color:#b92d3b;}
-.outcome-tile-INFO{background:#6b7280;border-color:#575d66;}
-.outcome-tile.outcome-tile-empty{background:#f4f5f7;border-color:#e0e3e8;color:#9aa1ab;}
+.visuals-panel-summary{padding:16px 18px 14px;}
+.visuals-head{display:flex;justify-content:space-between;align-items:baseline;gap:16px;flex-wrap:wrap;margin-bottom:12px;}
+.visuals-head .visuals-title{margin:0;}
+.visuals-sub{font-size:.85rem;color:#6b7280;}
+.outcome-tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:14px;}
+.outcome-tile{display:flex;flex-direction:column;align-items:flex-start;gap:6px;background:#fff;border:1px solid #e7eaee;border-radius:8px;padding:12px 14px;color:#1f2937;}
+.outcome-tile .badge{font-size:.72rem;padding:3px 8px;letter-spacing:.04em;}
+.outcome-tile-value{font-size:1.9rem;font-weight:700;line-height:1;color:#1f2937;}
+.outcome-tile-hint{font-size:.76rem;color:#6b7280;line-height:1.25;}
+.outcome-tile-INFO{background:#f8f9fb;}
+.outcome-tile.outcome-tile-empty .outcome-tile-value{color:#9aa1ab;}
+.outcome-tile.outcome-tile-empty .badge{opacity:.55;}
+.stack-bar{display:flex;gap:2px;height:30px;border-radius:6px;overflow:hidden;background:#eef2f6;}
+.stack-seg{display:flex;align-items:center;justify-content:center;min-width:0;font-size:.8rem;font-weight:700;color:#fff;white-space:nowrap;}
+.stack-seg.outcome-WARNING{color:#212529;}
+.stack-seg span{padding:0 6px;}
+.stack-caption{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:.8rem;color:#6b7280;}
+.stack-headline{color:#52606d;font-weight:600;}
+.print-filter-note{display:none;}
 
 .controls{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:20px;padding:16px;}
 .controls-left,.controls-right{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
@@ -4210,6 +4724,13 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
 .notice-panel{background:#f0f7fc;border:1px solid #cfe3f2;border-left:5px solid #0ea5e9;border-radius:8px;padding:12px 16px;margin-bottom:20px;font-size:.92rem;color:#2c3e50;page-break-inside:avoid;break-inside:avoid;}
 .azure-reliability-notice{background:#fff8e7;border-color:#e4cb8a;border-left-color:#b58105;}
 .notice-link{color:#0b6fa4;font-weight:600;word-break:break-all;overflow-wrap:anywhere;}
+.scope-panel{margin-top:32px;background:#f8f9fb;border-color:#e7eaee;border-left-color:#7c8c9a;}
+.scope-title{font-weight:700;color:#2c3e50;margin-bottom:6px;}
+.scope-panel p{margin:0 0 6px;}
+.scope-panel p:last-child{margin:0;}
+.scope-panel .notice-link{word-break:normal;overflow-wrap:break-word;}
+.subtle-link{color:inherit;text-decoration:none;border-bottom:1px dotted #9ca3af;}
+.subtle-link:hover{color:#0b6fa4;border-bottom-color:#0b6fa4;}
 
 .category-summary-panel{padding:16px;margin-bottom:20px;page-break-inside:avoid;break-inside:avoid;}
 .category-summary-title{font-size:1rem;font-weight:700;color:#2c3e50;margin:0 0 12px 0;}
@@ -4223,6 +4744,9 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
 .category-summary-table td:first-child{font-weight:600;color:#2c3e50;}
 .category-summary-count{font-weight:700;color:#111827;}
 .category-summary-count.status-FAIL{color:#dc3545;}
+.category-summary-count.status-WARNING{color:#b45309;}
+.category-link{color:inherit;text-decoration:none;border-bottom:1px dotted #94a3b8;}
+.category-link:hover{color:#0b6fa4;border-bottom-color:#0b6fa4;}
 .category-summary-count.outcome-zero{color:#111827;}
 .category-summary-count.indicator-count{font-weight:400;}
 .outcome-definitions{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid #e5e7eb;}
@@ -4230,18 +4754,25 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
 .outcome-definition-label{flex:0 0 auto;min-width:72px;text-align:center;padding:3px 7px;border-radius:4px;color:#fff;font-weight:700;font-size:.76rem;line-height:1.2;}
 .outcome-definition-label.outcome-WARNING{color:#212529;}
 
-.detail-section{padding:18px;margin-bottom:20px;}
+.detail-section{padding:0;margin-bottom:10px;border-left:6px solid #cbd5e1;border-radius:4px;}
+.detail-section[data-outcome='FAIL']{border-left-color:#dc3545;}
+.detail-section[data-outcome='WARNING']{border-left-color:#ffc107;}
+.detail-section[data-outcome='OBSERVE']{border-left-color:#0284c7;}
+.detail-section[data-outcome='PASS']{border-left-color:#1e7e34;}
+.detail-section[data-outcome='INFO']{border-left-color:#6b7280;}
 .compact-summary-table{width:100%;border-collapse:collapse;cursor:pointer;}
 .detail-section-static .compact-summary-table{cursor:default;}
-.compact-summary-table td{padding:10px;border:1px solid #ddd;background:#34495e;color:white;font-weight:bold;}
-.summary-check-id{width:60px;white-space:nowrap;font-size:.86rem;font-weight:600;}
+.compact-summary-table td{padding:13px 14px;border:none;background:#fff;color:#1f2937;font-weight:600;}
+.compact-summary-table:hover td{background:#f8f9fb;}
+.detail-section-static .compact-summary-table:hover td{background:#fff;}
+.summary-check-id{width:64px;white-space:nowrap;font-family:Consolas, Monaco, monospace;font-size:.8rem;font-weight:600;color:#6b7280 !important;}
 .summary-check-outcome{width:140px;text-align:center;}
 .summary-check-name{position:relative;padding-right:40px !important;}
-.summary-check-name::after{content:"\25BC";position:absolute;right:12px;top:50%;transform:translateY(-50%);}
+.summary-check-name::after{content:"\25BC";position:absolute;right:12px;top:50%;transform:translateY(-50%);color:#9ca3af;font-size:.8rem;}
 .detail-section.open .summary-check-name::after{content:"\25B2";}
 .detail-section-static .summary-check-name{padding-right:10px !important;}
 .detail-section-static .summary-check-name::after{content:"";}
-.detail-content{display:none;margin-top:15px;}
+.detail-content{display:none;padding:14px 18px 18px;border-top:1px solid #eef2f6;}
 .detail-section.open .detail-content{display:block;}
 .detail-table{border-collapse:collapse;width:100%;}
 .detail-table th{background:#34495e;color:white;padding:8px;border:1px solid #ddd;text-align:left;}
@@ -4281,28 +4812,33 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
 }
 .managed-label-azure{color:#0078d4;background:#eef5ff;border:1px solid #b8d4f5;}
 .managed-label-azure .managed-label-dot{background:#0078d4;}
-.outcome-PASS{background:#28a745;}
-.outcome-OBSERVE{background:#0ea5e9;}
+.outcome-PASS{background:#1e7e34;}
+.outcome-OBSERVE{background:#0284c7;}
 .outcome-FAIL{background:#dc3545;}
 .outcome-WARNING{background:#ffc107;color:#212529;}
-.outcome-INFO{background:#17a2b8;}
+.outcome-INFO{background:#6b7280;}
 .outcome-NOTCHECKED{background:#6c757d;color:#fff;}
-.section-heading{margin:28px 0 10px;color:#2c3e50;border-bottom:2px solid #d9e2ea;padding-bottom:6px;}
+.section-heading{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin:32px 0 10px;color:#2c3e50;border-bottom:2px solid #d9e2ea;padding-bottom:6px;}
+.back-to-top{font-size:.78rem;font-weight:500;color:#6b7280;text-decoration:none;white-space:nowrap;}
+.back-to-top:hover{color:#0b6fa4;}
 .recommendation-panel{margin-top:14px;padding:14px 16px;background:#fafbfd;border-left:5px solid #ccd3d9;}
 .recommendation-panel.outcome-FAIL{border-left-color:#dc3545;}
 .recommendation-panel.outcome-WARNING{border-left-color:#ffc107;}
-.recommendation-panel.outcome-INFO{border-left-color:#17a2b8;}
+.recommendation-panel.outcome-INFO{border-left-color:#6b7280;}
+.recommendation-panel.outcome-OBSERVE{border-left-color:#0284c7;}
 .recommendation-title{font-weight:700;color:#2c3e50;margin-bottom:6px;}
 .recommendation-body{margin-bottom:6px;}
 .empty-detail{color:#5b6b79;}
+.evidence-note{margin:8px 0 0;font-size:.85rem;color:#52606d;}
+.evidence-note-mark,.footnote-ref{font-weight:700;color:#0b6fa4;text-decoration:none;}
 .hidden-by-filter{display:none !important;}
 
-.report-footer{margin-top:auto;padding:14px 0 2px;border-top:1px solid #e5e7eb;color:#9ca3af;font-size:11px;line-height:1.35;}
+.report-footer{margin-top:auto;padding:14px 0 2px;border-top:1px solid #e5e7eb;color:#6b7280;font-size:11px;line-height:1.35;}
 .report-footer-inner{display:grid;grid-template-columns:1fr auto 1fr;align-items:end;gap:14px;}
 .footer-left,.footer-center,.footer-right{white-space:nowrap;}
 .footer-center{text-align:center;}
 .footer-right{text-align:right;}
-.footer-logo{height:32px;vertical-align:middle;margin-right:8px;opacity:.75;}
+.footer-logo{height:32px;vertical-align:middle;margin-right:8px;opacity:.9;}
 .footer-muted{display:block;}
 
 @media print {
@@ -4315,42 +4851,57 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
     .page{min-height:auto;padding-bottom:70px;}
     .visuals-panel,.controls,.detail-section,.category-summary-panel,.meta-box{box-shadow:none;}
     .visuals-panel{page-break-inside:avoid;break-inside:avoid;}
-    .chart-bar,.chart-track,.footer-logo{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+    .footer-logo,.badge,.stack-seg,.detail-section{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+    .back-to-top{display:none !important;}
+    .print-filter-note:not(:empty){display:block;margin:0 0 12px;font-size:.85rem;color:#52606d;}
+    h2.section-heading{break-after:avoid;page-break-after:avoid;}
+    .detail-section-static,.compact-summary-table{break-inside:avoid;page-break-inside:avoid;}
+    .meta-strip{flex-wrap:nowrap !important;}
+    .meta-box{flex:1 1 0 !important;}
+    .outcome-tiles{grid-template-columns:repeat(5,minmax(0,1fr)) !important;}
+    .category-summary-panel{break-inside:auto;page-break-inside:auto;}
+    .category-summary-table tr,.outcome-definitions{break-inside:avoid;page-break-inside:avoid;}
     .report-footer{position:fixed;bottom:0;left:0;right:0;padding:10px 24px 2px;background:#fff;}
 }
 
 @media (max-width: 900px){
     .meta-strip{flex-wrap:wrap;}
     .meta-box{flex:1 1 calc(50% - 5px);}
+    .outcome-tiles{grid-template-columns:repeat(3,minmax(0,1fr));}
     .report-footer-inner{grid-template-columns:1fr;gap:6px;}
     .footer-left,.footer-center,.footer-right{text-align:left;white-space:normal;}
 }
 @media (max-width: 720px){
     .controls{flex-direction:column;align-items:stretch;}
     .controls-left,.controls-right{width:100%;}
-    .chart-bars{gap:10px;}
-    .chart-bar-wrap{min-width:64px;}
+    .outcome-tiles{grid-template-columns:repeat(2,minmax(0,1fr));}
+    .section-heading{flex-wrap:wrap;}
+    body{margin:16px;}
+    .summary-check-id{width:44px;}
+    .summary-check-outcome{width:auto;}
+    .managed-label{white-space:normal;margin:4px 0 0;}
 }
 </style>
 </head>
 <body>
-<div class="page">
+<div class="page" id="top">
 <div class='report-header'>
     <div class='title-block'>
         <h1>SQL Server Security Assessment</h1>
-        <div class='header-subtitle'>Scope: High-Level Security Indicators (Community Edition)<!--SCOPE_SUFFIX--> | Version: {RELEASE_VERSION}</div>
+        <div class='header-subtitle'>Scope: High-Level Security Indicators (<a class='subtle-link' href='https://sarpedonqualitylab.us/resources/' target='_blank' rel='noopener noreferrer'>Community Edition</a>)<!--SCOPE_SUFFIX--> | Version: {RELEASE_VERSION}</div>
     </div>
 </div>
 
 <div class='exec-header-box'>
     <div class='meta-strip'>
-        <div class='meta-box'><div class='meta-title'>Sections Analyzed</div><div class='meta-value'>{SECTION_COUNT}</div></div>
-        <div class='meta-box'><div class='meta-title'>Core Security Controls</div><div class='meta-value'>{CHECK_COUNT}</div><!--INFO_ITEMS--></div>
-        <div class='meta-box'><div class='meta-title'>Report Date</div><div class='meta-value'>{REPORT_DATE}</div></div>
         <div class='meta-box'><div class='meta-title'>Target Server</div><div class='meta-value'>{TARGET_SERVER}</div></div>
+        <div class='meta-box'><div class='meta-title'>Report Date</div><div class='meta-value'>{REPORT_DATE}</div></div>
+        <div class='meta-box'><div class='meta-title'>Core Security Controls</div><div class='meta-value'>{CHECK_COUNT}</div><div class='meta-sub'><!--INFO_ITEMS-->Sections: {SECTION_COUNT}</div></div>
         <!--DATABASE_META_BOX-->
     </div>
 </div>
+
+<!--REPORT_NOTE-->
 
 <!--VISUALS_PANEL-->
 
@@ -4358,10 +4909,10 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
     <div class="controls-left">
         <div class="controls-label">Filter results by Outcome</div>
         <button class="filter-btn active" type="button" data-filter="ALL" data-label="All">All</button>
-        <button class="filter-btn" type="button" data-filter="PASS" data-label="PASS">PASS</button>
-        <button class="filter-btn" type="button" data-filter="OBSERVE" data-label="OBSERVE">OBSERVE</button>
-        <button class="filter-btn" type="button" data-filter="WARNING" data-label="WARNING">WARNING</button>
         <button class="filter-btn" type="button" data-filter="FAIL" data-label="FAIL">FAIL</button>
+        <button class="filter-btn" type="button" data-filter="WARNING" data-label="WARNING">WARNING</button>
+        <button class="filter-btn" type="button" data-filter="OBSERVE" data-label="OBSERVE">OBSERVE</button>
+        <button class="filter-btn" type="button" data-filter="PASS" data-label="PASS">PASS</button>
         <button class="filter-btn" type="button" data-filter="INFO" data-label="INFO">INFO</button>
     </div>
     <div class="controls-right">
@@ -4370,7 +4921,11 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
     </div>
 </div>
 
+<div class="print-filter-note" id="printFilterNote"></div>
+
 <!--DETAIL_BODY-->
+
+<!--SCOPE_PANEL-->
 
 <div class="report-footer">
     <div class="report-footer-inner">
@@ -4382,8 +4937,8 @@ button.disabled-btn{background:#e2e5e8;color:#777;border-color:#e2e5e8;cursor:no
             <span class="footer-muted">Version {RELEASE_VERSION}</span>
         </div>
         <div class="footer-right">
-            Logic &amp; Engine by <a href="https://www.andreas-wolter.com" target="_blank" rel="noopener noreferrer">Andreas Wolter</a> (MCSM)
-            <span class="footer-muted">&#169; 2026 Sarpedon Quality Lab US</span>
+            Logic &amp; Engine by <a href="https://www.andreas-wolter.com?utm_source=chatgpt.com" target="_blank" rel="noopener noreferrer">Andreas Wolter</a> (MCSM)
+            <span class="footer-muted">A product of Sarpedon Quality Lab LLC &middot; &#169; 2026 Andreas Wolter</span>
         </div>
     </div>
 </div>
@@ -4415,29 +4970,16 @@ function updateButtons(){
     }
 }
 
-function pct(count, total){
-    if (!total) return '0%';
-    return Math.round((count / total) * 100) + '%';
-}
 
 function setText(id, value){
     const el = document.getElementById(id);
     if (el) el.textContent = value;
 }
 
-function setBar(id, count, maxCount){
-    const el = document.getElementById(id);
-    if (!el) return;
-    const height = maxCount > 0 ? Math.max(8, Math.round((count / maxCount) * 100)) : 0;
-    el.style.height = (count > 0 ? height : 0) + '%';
-    el.style.display = count > 0 ? 'block' : 'none';
-    const label = el.querySelector('.chart-bar-pct-inside');
-    if (label) label.hidden = count === 0;
-}
-
 function outcomeCounts(){
     const counts = {PASS:0, OBSERVE:0, WARNING:0, FAIL:0, INFO:0};
     sections.forEach(section => {
+        if (section.getAttribute('data-summary-eligible') === 'false') return;
         const outcome = getOutcome(section);
         if (counts.hasOwnProperty(outcome)) counts[outcome] += 1;
     });
@@ -4452,37 +4994,60 @@ function setTile(id, count){
     if (tile) tile.classList.toggle('outcome-tile-empty', count === 0);
 }
 
+function fitSegmentLabel(segment, candidates){
+    // Use the longest label that fits inside its segment; a segment too narrow for any label stays unlabeled.
+    const label = segment.firstChild;
+    for (const text of candidates) {
+        label.textContent = text;
+        if (label.scrollWidth + 8 <= segment.clientWidth) return;
+    }
+    label.textContent = '';
+}
+
 function updateVisuals(){
-    const order = ['PASS','OBSERVE','WARNING','FAIL'];
+    const order = ['FAIL','WARNING','OBSERVE','PASS'];
     const counts = outcomeCounts();
     const total = order.reduce((a, k) => a + counts[k], 0);
-    const maxCount = Math.max(0, ...order.map(k => counts[k]));
 
-    setText('bar-pass-value', counts.PASS);
-    setText('bar-observe-value', counts.OBSERVE);
-    setText('bar-warning-value', counts.WARNING);
-    setText('bar-fail-value', counts.FAIL);
-
-    setText('bar-pass-pct', pct(counts.PASS, total));
-    setText('bar-observe-pct', pct(counts.OBSERVE, total));
-    setText('bar-warning-pct', pct(counts.WARNING, total));
-    setText('bar-fail-pct', pct(counts.FAIL, total));
-
-    setBar('bar-pass', counts.PASS, maxCount);
-    setBar('bar-observe', counts.OBSERVE, maxCount);
-    setBar('bar-warning', counts.WARNING, maxCount);
-    setBar('bar-fail', counts.FAIL, maxCount);
-
-    setTile('tile-pass-value', counts.PASS);
-    setTile('tile-observe-value', counts.OBSERVE);
-    setTile('tile-warning-value', counts.WARNING);
     setTile('tile-fail-value', counts.FAIL);
+    setTile('tile-warning-value', counts.WARNING);
+    setTile('tile-observe-value', counts.OBSERVE);
+    setTile('tile-pass-value', counts.PASS);
     setTile('tile-info-value', counts.INFO);
+    document.querySelectorAll('.js-core-count').forEach(el => { el.textContent = total; });
+    document.querySelectorAll('.js-info-count').forEach(el => { el.textContent = counts.INFO; });
+
+    const bar = document.getElementById('outcomeStackBar');
+    if (bar) {
+        bar.textContent = '';
+        order.forEach(k => {
+            if (!counts[k]) return;
+            const segment = document.createElement('div');
+            segment.className = 'stack-seg outcome-' + k;
+            segment.style.flex = '0 0 calc(' + (counts[k] / total * 100).toFixed(2) + '% - 2px)';
+            segment.title = k + ': ' + counts[k] + ' of ' + total;
+            segment.appendChild(document.createElement('span'));
+            bar.appendChild(segment);
+            fitSegmentLabel(segment, [String(counts[k])]);
+        });
+    }
+
+    const need = counts.FAIL + counts.WARNING;
+    let headline = 'No core security controls were scored';
+    if (need) headline = need + ' of ' + total + ' core security controls ' + (need === 1 ? 'needs' : 'need') + ' action (' + counts.FAIL + ' FAIL, ' + counts.WARNING + ' WARNING)';
+    else if (total) headline = 'No FAIL or WARNING among the ' + total + ' core security controls';
+    setText('outcomeHeadline', headline);
+}
+
+function updatePrintFilterNote(){
+    const note = document.getElementById('printFilterNote');
+    if (!note) return;
+    note.textContent = activeOutcome === 'ALL' ? '' : 'The ' + activeOutcome + ' filter was active on screen. All checks are included in print.';
 }
 
 function updateFilterButtons(){
     const counts = outcomeCounts();
-    const total = sections.length;
+    const total = sections.filter(section => section.getAttribute('data-summary-eligible') !== 'false').length;
     filterButtons.forEach(btn => {
         const filter = (btn.getAttribute('data-filter') || 'ALL').toUpperCase();
         const label = btn.getAttribute('data-label') || filter;
@@ -4500,6 +5065,7 @@ function applyFilters(){
         const show = activeOutcome === 'ALL' || oc === activeOutcome;
         section.classList.toggle('hidden-by-filter', !show);
     });
+    updatePrintFilterNote();
     updateButtons();
 }
 
@@ -4536,6 +5102,7 @@ if (collapseBtn) {
 }
 
 updateVisuals();
+window.addEventListener('resize', updateVisuals);
 updateFilterButtons();
 applyFilters();
 updateButtons();
@@ -4594,7 +5161,7 @@ catch {
             </Grid>
         </StackPanel>
 
-        <StackPanel Grid.Row="1">
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel>
             <Grid Margin="0,4,0,0">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="110"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                 <TextBlock Text="Platform:" FontSize="11" Foreground="#7F8C8D" VerticalAlignment="Center"/>
@@ -4644,10 +5211,15 @@ catch {
                 <PasswordBox Name="PasswordInput" Grid.Column="1" FontSize="13" Padding="4" Height="24" Width="Auto" IsEnabled="False"/>
             </Grid>
 
-            <Expander Name="AdvancedExpander" Header="Advanced" Margin="0,6,0,0" FontSize="11" ToolTip="Older SQL Server versions may not support modern encryption modes.">
-                <Border Background="#FFFFFF" BorderBrush="#D6DBDF" BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,6,0,0" MinWidth="360">
-                    <StackPanel>
-                        <Grid Margin="0,0,0,4">
+            <Grid Margin="0,6,0,0">
+                <Grid.Resources><BooleanToVisibilityConverter x:Key="OptionsVisibility"/></Grid.Resources>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Expander Name="ConnectionOptionsExpander" Grid.Column="0" Header="Connection settings" FontSize="11"/>
+                <Expander Name="LimitedAccessOptionsExpander" Grid.Column="1" Header="Limited-access options" FontSize="11"/>
+                <Expander Name="ReportOptionsExpander" Grid.Column="2" Header="Report options" FontSize="11"/>
+                <Border Name="ConnectionOptionsPanel" Grid.Row="1" Grid.ColumnSpan="3" Visibility="{Binding IsExpanded, ElementName=ConnectionOptionsExpander, Converter={StaticResource OptionsVisibility}}" Background="#FFFFFF" BorderBrush="#D6DBDF" BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,6,0,0"><StackPanel>
+<Grid Margin="0,0,0,4">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="110"/>
                                 <ColumnDefinition Width="*"/>
@@ -4659,7 +5231,7 @@ catch {
                                 <ComboBoxItem Content="Strict" Tag="Strict"/>
                             </ComboBox>
                         </Grid>
-                        <Grid Margin="0,0,0,4">
+<Grid Margin="0,0,0,4">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="110"/>
                                 <ColumnDefinition Width="*"/>
@@ -4667,35 +5239,39 @@ catch {
                             <TextBlock Text="Certificate:" FontSize="11" Foreground="#7F8C8D" VerticalAlignment="Center"/>
                             <CheckBox Name="TrustCert" Grid.Column="1" Content="Trust server certificate" FontSize="11" VerticalAlignment="Center"/>
                         </Grid>
-                        <Grid Margin="0,0,0,4">
+                </StackPanel></Border>
+                <Border Name="LimitedAccessOptionsPanel" Grid.Row="2" Grid.ColumnSpan="3" Visibility="{Binding IsExpanded, ElementName=LimitedAccessOptionsExpander, Converter={StaticResource OptionsVisibility}}" Background="#FFFFFF" BorderBrush="#D6DBDF" BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,6,0,0"><StackPanel>
+<Grid Margin="0,0,0,4">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="110"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock Text="Compatibility:" FontSize="11" Foreground="#7F8C8D" VerticalAlignment="Center"/>
-                            <CheckBox Name="SkipSecurityAdminChecks" Grid.Column="1" Content="Skip checks that require securityadmin-role membership" FontSize="11" VerticalAlignment="Center"/>
+                            <CheckBox Name="SkipSecurityAdminChecks" Grid.Column="1" Content="Skip checks requiring sysadmin" FontSize="11" VerticalAlignment="Center"/>
                         </Grid>
-                        <Grid>
+<Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="110"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <CheckBox Name="SkipAzureAdminChecks" Grid.Column="1" FontSize="11" Margin="0,0,0,4" IsEnabled="False" ToolTip="Enables the limited Azure SQL Database permission preflight when the administrator-dependent check is skipped.">
+                            <CheckBox Name="SkipAzureAdminChecks" Grid.Column="1" FontSize="11" Margin="0,0,0,4" IsEnabled="False" ToolTip="Skip checks that require administrator-level Azure SQL Database visibility.">
                                 <TextBlock Text="Skip checks requiring server admin or Entra ID admin" TextWrapping="Wrap"/>
                             </CheckBox>
                         </Grid>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="110"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Text="Reports:" FontSize="11" Foreground="#7F8C8D" VerticalAlignment="Center"/>
-                            <CheckBox Name="CreateIndividualDBLevelReportsCheck" Grid.Column="1" Content="Create additional per database reports" FontSize="11" VerticalAlignment="Center"/>
+                </StackPanel></Border>
+<Border Name="ReportOptionsPanel" Grid.Row="3" Grid.ColumnSpan="3" Visibility="{Binding IsExpanded, ElementName=ReportOptionsExpander, Converter={StaticResource OptionsVisibility}}" Background="#FFFFFF" BorderBrush="#D6DBDF" BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,6,0,0">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="110"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="Report note:" FontSize="11" Foreground="#7F8C8D" VerticalAlignment="Center"/>
+                            <TextBox Name="ReportNoteInput" Grid.Column="1" FontSize="12" Padding="4" AcceptsReturn="False" TextWrapping="NoWrap" ToolTip="Optional. Up to 150 Unicode characters, including ** markers. Use **text** for bold. The invoking Windows account is added automatically."/>
                         </Grid>
+                        <TextBlock Text="Up to 150 characters, including ** markers. Use **text** for bold." FontSize="10" Foreground="#7F8C8D" Margin="110,0,0,6" TextWrapping="Wrap"/>
+                        <CheckBox Name="CreateIndividualDBLevelReportsCheck" Content="Create additional per database reports" FontSize="11" Margin="110,0,0,0"/>
                     </StackPanel>
                 </Border>
-            </Expander>
-        </StackPanel>
+            </Grid>
+        </StackPanel></ScrollViewer>
 
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
             <Button Name="TestBtn" Content="Test Connection and Permissions" Width="200" Height="26" Margin="0,0,6,0" ToolTipService.ShowOnDisabled="True"/>
@@ -4711,6 +5287,7 @@ catch {
 # --- Load XAML ---
 $Reader = New-Object System.Xml.XmlNodeReader($XAML)
 $Window = [Windows.Markup.XamlReader]::Load($Reader)
+$Window.MaxHeight=[System.Windows.SystemParameters]::WorkArea.Height-32
 $script:SqlSafeDialogWindow = $Window
 # --- Set window icon from embedded base64 ---
 $iconBase64 = 'AAABAAEA8gAAAAEAIAAo6AMAFgAAACgAAADyAAAAAAIAAAEAIAAAAAAAAMgDACMuAAAjLgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAt93CALfdwgC33cIAt93CALnewwCf0q4Ab7yEAHG9hgBxvYYAcb2GAHG9hgBxvYYAcb6GAHG+hgBxvoYAcb6GAHG+hgBxvoYAcb6GAHG+hgBxvoYAcb6GAHG+hgBxvoYAcb6GAHG+hgBxvoYAcb6GAHG9hgBxvYYAcb2GAHG9hgBwvIUApdWyALjewwC33cIAt93CALfdwgC33cIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADa7eAA2+3hAMHhygC23cEAs9u+AHa/iwBxvYYAcb2GAHG9hgBxvoYAcb6GAHK+hwByvocAcr6HAHK+hwArnksAvuDIR73gx1C94MdQv+HJUKPUsVBvvIRQcb2GUHG9hlBxvYZQcb2GUHG9hlBxvoZQcb6GUHG+hlBxvoZQcb6GUHG+hlBxvoZQcb6GUHG+hlBxvoZQcb6GUHG+hlBxvoZQcb6GUHG+hlBxvoZQcb2GUHG9hlBxvYZQcb2GUHC8hVCp17ZQv+DJUL3gx1C94MdQv+DIQmW4fAByvocAcr6HAHK+hwBxvoYAcb6GAHG+hgBxvoYAcb2GAHG9hgB6wY4AtdzAALbdwQDD480A3O7hANrt4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2+7gANru3wC+4McAstq9AHa/iQBxvYYAcb2GAHG+hgBxvoYAcr6HAI3KngDo8+xAx+TQZ7zfxmS43cNkd8CLZHG9hmRxvYZkcb2GZHG+hmRxvoZkcr6HZHK+h2Ryvodkcr6HZHbAi2ub0Kr1ndGr/53Rq/+e0qz/jsqf/3C9hf9xvYb/cb2G/3G9hv9xvYb/cb2G/3G+hv9xvob/cb6G/3G+hv9xvob/cb6G/3G+hv9xvob/cb6G/3G+hv9xvob/cb6G/3G+hv9xvob/cb6G/3G+hv9xvYb/cb2G/3G9hv9xvYb/cb2G/5HMov+d0qz/ndGr/53RrP+a0Knsc7+IZnK+h2Ryvodkcr6HZHG+hmRxvoZkcb6GZHG+hmRxvYZkcb2GZHrBjmS738VkvN/GZMrm0mfr9e83kcyhAHG+hwBxvoYAcb6GAHG9hgBxvYYAeMCMALPbvwC/4ckA2u3gANrt4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAut/EALrfxAC838UApdWyAHO+iAB0v4kAc7+IAHS/iQB+xJEA5PLnXcPiy3u23MF5dr+JeXG9hnlxvYZ5cb6GeXG+hnlxvod5b7yEdaDTr9id0az/l8+n/5XOpf90v4n/cb2G/3G9hv9xvob/cb6G/3G+hv9yvof/cr6H/3K+h/9yvof/cr6H/3C9hf9wvYX/cL2F/3C9hf9xvYb/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cL2G/3C9hf9wvYX/cL2F/3C9hf9yvof/cr6H/3K+h/9yvof/cr6H/3G+hv9xvob/cb6G/3G+hv9xvYb/dsCL/5bOpv+Xz6f/n9Kt/53SrM1uvIN0cb6HeXG+hnlxvoZ5cb2GeXG9hnl4wIx5uN3DecTjznvl8ulTjMqdAHK+hwBxvoYAcb2GAHC9hQCn1rQAud7EANbr3QDc7uIA2OveAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMHiygDB4soAwuLLAJTNpAB9w5AAfMOPAHrCjgCDxpYA1+3dEb/hyIyn1rSOc76IjnS/iI5zv4iOdL+JjnO/iI2d0qvtls6l/5DLoP90voj/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cL2F/2+9hf9wvYX/cL2F/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cL2F/3C9hf9vvYX/cL2F/3K+h/9yvof/cr6H/3K+h/9yvof/cb2G/3W/if+QzKH/ls6m/5rQqeRwvYWLcr6HjnG+ho5xvYaOcL2FjqrXt4694MeO3O7hg////wJyvoYAcb6GAG+8hACOyp4Aud7EALfdwgC33cIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAy+bSAM3n1ADH5M8Aqde1AI/LnwCMyp0ApdWyAMXkzVDE482olc6lon3DkKJ8w4+iesKOonrCjqJ/xJKzksyi/4jImv91v4r/db+J/3S/if90v4n/c7+I/3C+hv9xvYb/cb2G/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3C9hf9wvYX/cL2F/3K+h/9yvof/cr6H/3K+h/9xvYb/hseY/43Knv+Wzqb/dsCKqXG+hqJxvoaib7yEoo7Kn6K738aoveDHQpPNpABxvoYAcr6HAJHMogC03L8AuN7DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANjt3gDZ7t8Aut/EAKjXtQCo17QA0+nYDsjlz6yp17a2j8uftozKnbaIyJm0kcyh35fPpv+HyJn/fsSS/33DkP97wo//esKO/3nBjf92wIr/db+K/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9xvYb/cL2F/3C9hf9yvof/cr6H/3K+h/9xvYb/esKO/4jImv99w5DYcL6GtHG+hrZyvoe2kcyit7XcwKXJ5dIHcb6HAG+9hACJyJsAyeXSANzu4gDa7eAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADS69kA0+vaAdDq1wTH5dAE////ANjt3oG638TOqNe1yaPUsMif063Oo9Sw/5nQqP+QzKD/jMqe/4nJm/+Gx5f/gsaV/4HFk/9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9xvof/cb2G/3G+hv9yvof/cr6H/3K+h/95wY3/gMST/nO+iMtxvofJb72EyYnIm8nI5dDP2OzeYP///wBwvYUEptW0BL3gyAG33cIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADR0dEA09PTALm6uQC1uLYAxMjGAOTw5gDc5d4J3N7bAMPlywDU7NtL0OrX3sfl0Nm+4cnYuuDF87Hcvf+p17b/o9Sw/57SrP+Y0Kf/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9xvob/cr6H/3K+h/9yvof/dsCK/4DFk/97wo/scb6G13C9hdmk1LHXq9e3LmS4ewp1v4kLotOwDN7v4wmTzaQAj8qfALvfxgC33cIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALq6ugC8vLwAsbGxALOzswDY2NgMuru6FrW4thXDyMUV1dzXI9zl3r7c3tsF3e/jNdnu4PHQ6df/x+XQ/7/hyf+23sH/r9u7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb6G/3K+h/9yvof/cr6H/3fAjP9zv4jrcb6G5nS/ieac0avqzefVs121dhKQy6EWxeTOCorJmwBvvIQAveDIAOTy6QDa7eAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApKSkAKSkpACkpKQAqqqqAMPDwwqysrIjmZmZHMnJyZ63uLf3tbi28cPIxfHR19Pz3OTe4t7e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3W/if92wIv8b72F8YvJnPiq17aNYLZ3G2+8hCLE480i////BYTGlgDQ6NcA3e/jAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0dHRAM/PzwCoqKgAo6OjA6SkpDGioqItsrKyd66urv+kpKT5paWl/ausq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/c76I/3O+iPxxvob5cL2F+a7Zu/qk1bJacr6HL9rt4C0AiyQAk82jAJTNpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApKSkAKSkpACampoA09PTOampqUOlpaVepKSk+6SkpP+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3G+hv91v4r/tdzA7oPGlU2Xzqc0cb2GAJnPqADg8OUA2u3gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApKSkAKSkpACkpKQApKSkPKamply/v7/qp6en/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9wvYX/dcCJ/4bHmN9uvIRWnNGrWvP49S233cIA4/HnANrt4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApKSkAKSkpACkpKQApKSkOKWlpWylpaXapaWl/6SkpP+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb6G/3C9hf+JyJv/oNOvwqzYuGr9/f4lq9i4AHG9hgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAurq6ALy8vACvr68ApKSkLaSkpIClpaXMpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3G9hv9uvIT/j8ug/5LMorljt3ofhcaXAJfOpwCUzaQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKSkpACzs7MAwcHBHrW1tZSkpKTCpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9wvYX/cL2G/3K+h7mOyp+SpNSyFIjImQBxvoYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApKSkAKKiohinp6e/qqqq/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3vCj/91v4m0bLyCDsTjzQDb7uEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1tbWAKWlpQClpaUVpaWlw6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb6G/3K+h/95wY3G0urZp9rt4AaSyqEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaUApaWlE6WlpcelpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3O/iP+Hx5n/k82jrc3n1Qba7eAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACjo6MApKSkAKWlpROlpaXIpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3G9hv+Gx5j/0uraqMbkzwBxvoYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKSkpACkpKQUpaWlx6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3S/iP96wo7Jb72EDnG+hgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADR0dEAt7e3AKSkpLilpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9xvoalesKOAJTNpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANXV1QDa2tojqKio0KWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3bAisGg0q4dl86nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAxMTEAMXFxa+tra3/pKSk/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9xvof/esKO/4vJnJqKyZwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACkpKQApKSkrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb6GmXG+hgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/d8CL/3bAi/91wIr/dL+J/3S/if9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jcqe/4nJm/+Gx5j/hMaW/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jBjP93wIv/dsCL/3XAiv90v4n/dL+J/3O/iP9zv4j/c76I/3O+iP9zvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/7Dbu/+p2Lb/o9Sx/57SrP+Z0Kj/lM6k/5DMof+Nyp7/icmb/4bHmP+Expb/gcWU/3/Ekv99w5D/e8KP/3rCjv95wY3/eMGM/3fAi/92wIv/dcCK/3S/if90v4n/c7+I/3O/iP9zvoj/c76I/3O+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb2G/3C9hf9wvYX/cL2F/3C9hf9wvYb/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9wvYb/cL2F/3C9hf9wvYX/cL2F/3C9hv9xvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0NfT/9zk3uPe3t0F3e/jPNnu4P/Q6df/x+XQ/7/hyf+23sH/sNu7/6nYtv+j1LH/ntKs/5nQqP+UzqT/kMyh/43Knv+JyZv/hseY/4TGlv+BxZT/f8SS/33DkP97wo//esKO/3nBjf94wYz/dsCK/3O/if9zv4j/cr6H/3O/iP9zv4j/c7+I/3O+iP9zvoj/c76H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/+Hx5n/j8ug/47Ln/+Oy5//jsuf/4rJnO9yvoeecr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefcr6Hn3K+h59yvoefc76HoIvJnfaOy5//jsuf/47Ln/+Oy5//ismc/3rCjv9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3G+hv9wvYX/cL2F/3C9hf9xvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACjo6MAo6OjrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q19P/3OTe497e3QXd7+M82e7g/9Dp1//H5dD/v+HJ/7bewf+w27v/qdi2/6PUsf+e0qz/mdCo/5TOpP+QzKH/jMqd/4fImf+Ex5b/g8aV/4HFlP9/xJL/fcOQ/3vCj/96wo7/ecGN/3jAjP+BxJT/l8+n/5bPpv+Wzqb/hseYuHK+h4dzv4iKc76IinO+iIpzvoeKcr6HinK+h4pzvoeKc76IinO+iIpzvoiKcr2HiqrXt4q+4MmKveDHir3gx4q94MeMvuDJaX3DkAByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwByvocAcr6HAHK+hwBgtncAvuDIcr3gx4u94MeKveDHir7gyIqy276KiMiainK9h4pzvoiKc76IinO+iIpyvoeKcr6HinK+h4pyvoeKcr6HinK+h4pwvYWGh8eZw5TOpf+UzaT/lM2k/3rCjv9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb2G/3C9hf9wvYX/cb6G/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6HmXK+hwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAL29vQC+vr6uq6ur/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6usq/+3ubf/w8jF/9DX0//c5N7j3t7dBd3v4zzZ7uD/0OnX/8fl0P+/4cn/tt7B/67auv+p17b/o9Sx/57SrP+Z0Kj/lM6k/5DLoP+Y0Kj/q9i3/6nXtv+Z0KiwfsSRcX/EknV9w5B1e8KPdXrCjnV6wY51d8CLdY7Kn3XC4st1wOHJdb/hyXnK5tMmh8iaAHO/iABzvogAc76IAHO+hwByvocAcr6HAHO+hwBzvogAc76IAHO+iAByvYcAp9a1ALrfxQC53sQAud7EALnexAC53sQAud7EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALnexAC53sQAud7EALnexAC53sQAut7FAK7ZuwCHx5kAcr2HAHO+iABzvogAc76IAHK+hwByvocAcr6HAHK+hwByvocAcr6HAInImgDG5M8wvuDIeb7gyHW/4cl1hMaXdXK9h3Vzvoh1cr6HdXK+h3Vyvod1cr6HdW+9hHCNyp68mtCp/5rQqf99w5H/cr6H/3K+h/9yvof/cr6H/3K+h/9xvob/cL2F/3G9hv9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvoeZcr6HAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA09PTANTU1K6xsbH/pKSk/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/q6yr/7e5t//DyMX/0dfT/9zk3uje3t0F3e/jPdnu4P/Q6df/x+XQ/77hyP/F5c7/yebR/7XdwIOi1K9entKsYJnQqGCVzqVgkMugYKPUsWDL59NgyOXRZNLq2SKTzaMAf8SSAH3DkAB7wo8AesKOAHrBjgB3wIwAjMmeAL3gxwC738UAut/FALrfxQC638UAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAud7EALnexAC53sQAud7EALrexQCDxZYAcr6HAHO+iAByvocAcr6HAHK+hwByvocAh8eZAMbk0Cu/4clkwOHKYIfHmmByvYdgcr6HYHK+h2Byvodgb72FXYnJm4+h06//i8md/3G9hv9yvof/cr6H/3K+h/9yvof/cb2G/3G9hv9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h5lyvocAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADS0tIA09PTrrGxsf+kpKT/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+rrKv/t7m3/8PIxf/Q1tL22uLcUd/f3gHd7+MS2e7gTdDp10zH5dBMveHITNDq2Ezb7+FN8/n0C6rYtgCe0qwAmdCoAJXOpQCQy6AAotSwAMbkzgDD48wAw+PMAMPjzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJbh+wCW4fsAluH7AJbh+wCW4fsAluH7AJbh+wCW4fsAluH7AJbh+wCW4fsAjN77ADTG+AAwxfgAMMX4ADDF+AAwxfgAMMX4ADDF+AAwxfgAMMX4ADLG+ABi0/kAk+D7AJbh+wCW4fsAluH7AJbh+wCW4fsAluH7AJbh+wCW4fsAluH7AJbh+wCW4fsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC53sQAud7EALnexAC638UAhseYAHK9hwByvocAcr6HAHK+hwCAxJMA1+veEcLizE6d0axMcb2GTHK+h0xyvodMcr6HTHjBjFOi1LHuntKt/3S/if9zvoj/cr6H/3K+h/9yvof/cb6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb6GmXG+hgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANLS0gDT09OssbGx/6SkpP+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6WlpfylpaX8paWl/K2trfzAwMD/wMDAiKenpzS3ubc6w8jFOs/V0jb///8A29zaAN3v4wDZ7uAA0OnXAMfl0AC94cgAzunWANjt3gDW7NwA1uzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAl+H7AJfh+wCX4fsDluH7A5bh+wOZ4vsDYtP5Ay3E+AMwxfgDMMX4AzDF+AMwxfgDMcb4AzHG+AMxxvgDMcb4AzHG+AMxxvgDMsb4AzLG+AMyxvgDMsb4AzLG+AMyxvgDAGjuAY/f+yiV4fvFleH7xZXh+8WV4fvFleH7xZXh+8WV4fvFleH7xZXh+8WK3vvFNMb4xTDF+MUwxfjFMMX4xTDF+MUwxfjFMMX4xTDF+MUwxfjFMsb4xWHS+cWS4PvFleH7xZXh+8WV4fvFleH7xZXh+8WV4fvFleH7xZXh+8WV4fvAjN77HAC39gIyxvgDMsb4AzLG+AMyxvgDMsb4AzHG+AMxxvgDMcb4AzHG+AMxxvgDMcb4AzHG+AMwxfgDMMX4AzDF+AMwxfgDLcT4A2vV+gOZ4vsDluH7A5bh+wOW4fsDluH7AJbh+wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALnexAC53sQAu9/GAJrQqQBxvYYAcr6HAHK+hwByvocAP6dbAMHiyzO33cI6db+KOnO+iDpyvoc6abp/M6DTrpib0Kr/e8KP/HK+h/xyvof8cr6H/HO+iP9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cb2G/4TGl/+r2LeXqde1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0tLSANjY2BmoqKjMpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ampvilpaX1paWl9ampqfbHx8fZqampLaWlpSmlpaUpsLCwKcvLyyrg4OAOtba1ALe5twDDyMUA0NXSANLY1ADQ1tIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyO36AMrw/QDH7v0Avuz9AITc+wB62foAc9j6AG3X+gBn1foAYtP6AF7S+QB62voAqef8B6fm/Aql5vwKmuL8CkfM+QpByvkKPsn5Cj3J+Ao7yfgKOcj4CjfI+Ao3x/gKNcf4CjXH+AooxPgJfNr6JZLg+9GR4PvWkeD71pXh+9Zg0vnWLcT41jDF+NYwxfjWMMX41jDF+NYxxvjWMcb41jHG+NYxxvjWMcb41jHG+NYyxvjWMsb41jLG+NYyxvjWMsb41jLG+NYyxvjVNsf430PL+f9Dy/n/Q8v5/0PL+f9Dy/n/Q8v5/0PL+f9Dy/n/Q8v5/0HK+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Osj4/0PL+P9Dy/n/Q8v5/0PL+f9Dy/n/Q8v5/0PL+f9Dy/n/Q8v5/0PL+f81x/jcMsb41jLG+NYyxvjWMsb41jLG+NYyxvjWMcb41jHG+NYxxvjWMcb41jHG+NYxxvjWMcb41jDF+NYwxfjWMMX41jDF+NYtxPjWaNT61pTh+9aR4PvWkeD71pHg+8tx1/obL8X4CjLG+AoyxvgKMsb4CjHG+AoxxvgKMcb4CjDF+AowxfgKMMX4CjjH+AqS4PsKmOL7Cpji+wqZ4vsHatX6ADLG+AAxxvgAMcb4ADHG+AAwxfgAMMX4ADrI+ACR4PsAluH7AJbh+wCV4PoAAAAAAAAAAAAAAAAAAAAAAAAAAAC53sQAud7EALHavQB1v4oAc76IAHK+hwCGx5gAy+bTEqvYuCt/xJMpcb6GKXK+hymBxZQ0pta043a/ivVzvof1cr6H9XO/iPl0v4j/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/cr6H/3K+h/9yvof/ecGNvNrt3xO/4cgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADS0tIAwcHBALm5ubKqqqr/paWl/6Wlpf+lpaX/paWl/6ampvqlpaXrpaWl7KSkpOy/v7/wx8fHVp2dnRelpaUbqqqqG9PT0xeSkpIApaWlAKWlpQCvr68AyMjIANTU1ADS0tIAAAAAAAAAAAAAAAAAAAAAANLy/QDT8v0Az/H9AMXv/QC87P0Asun8AKnn/ACk5vwAzvH9D8rv/RTB7P0ThNz7E3rZ+hNz2PoTbdf6E2fV+hNi0/oTXtL5E0rM+BCe4/ywnuP86Jzj/OSR4PvkR8z55EHK+eQ/yfnkPcn45DvJ+OQ5yPjkN8j45DfH+OQ1x/jkNcf45DTH+OQ1x/joPsn4/z3J+P89yfj/Psn4/zfH+P8xxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Mcb4/zHG+P8xxvj/Mcb4/zHG+P8xxvj/Mcb4/zHG+P8xxvj/Mcb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Mcb4/zHG+P8xxvj/Mcb4/zHG+P8xxvj/Mcb4/zHG+P8xxvj/Mcb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zHG+P84yPj/Psn4/z3J+P89yfj/Pcn4/zPG+OcyxvjkMsb45DLG+OQyxvjkMcb45DHG+OQxxvjkMMX45DDF+OQwxfjkN8f45Ijd++SO3/vkjt/76Yre+6AJu/cOMsb4EzHG+BMxxvgTMcb4EzDF+BMwxfgTOsj4E5fh+xOc4/sUn+P7DU3N+QAyxvgAMcb4ADHG+AAwxfgAMcX4AIXc+gCX4fsAluH7AJDY8QAAAAAAAAAAALnexAC738YAp9a0AH7DkgBxvocAcr6HAABoAAC33cMYd8CLG3O+hxtftncVq9i4ZpbOpvJwvYbscr6H63jBjPp2wIv/cr6H/3K+h/9yvof/cr6H/3zCkP+SzKOfmc+oALnewwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC9vb0Avb29Dbq6uryoqKj/qqqq/qWlpeGqqqrkurq6npmZmQqlpaUQpKSkEMTExBDg4OAEs7OzAKWlpQCqqqoAz8/PANLS0gAAAAAA09PTANPT0wDW1tYAwsLCALu7uwDMzMwA0tLSANDQ0ADc9f4A1/P+AM/x/QXP8f0gxe/9ILzs/SCy6fwgqef8IJ7k/B7C7v3Dv+z98rfq/e+E3Pvvetn673PY+u9t1/rvZ9X672LT+u9e0vnvWdH571jQ+fxW0Pn/Us/5/07N+f9GzPn/Qsv5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/OMj4/zjI+P84yPj/Nsf4+jLG+O8yxvjvMsb47zHG+O8xxvjvMMX47zDF+O85x/jvhdz674nd+/SE3Pq0IsL4GzLG+CAxxvggMcb4IDDF+CAxxfggjN77IKDk+x0AQ+kAMsb4ADHG+AAxxvgALcT4AGDS+QC36vwAzfD9AMnv/QA9SkEAvN/GALLbvgB2wIsAc76HAIzKnQDK5tMFndGsEHC9hRA9plkK0+ranqTUsuR3wIvfc76H4nrBjf94wYz/k82jrZnQqQiYz6gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALy8vAC/v78AsLCwDKmpqbnNzc26u7u7Dqurqwe9vb0Ft7e3AKWlpQCkpKQAwsLCANbW1gDS0tIA0dHRANTU1ADKysoApaWlAKWlpQCysrIA3d3dEtnZ2TDExMQvu7u7L8zMzC/R0dEI0NDQANz1/gDk9/8F1/P9Xc/x/frF7/34vOz9+LLp/Pip5/z4oOX8+Jnj+/2R4fv/it77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P81x/j/Ncf4/zTH+P0yxvj4Msb4+DHG+Pgxxvj4McX4+DHF+Ph12Pr4g9z66UjM+TwyxvgvMcb4LzHG+C8sxPgvZNP6L8Pt/TD//v8OVM/5ADHG+AA1x/gAkuD7AMbu/QDJ7/0Aud7EAL/hyQCb0KoAcL2FAMbkzwDe7+QFqNa1B3fAigek1LEVrdm6xXa/iq2Qy6AHls6lAJbOpgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUAqampAc7OzgHT09MAAAAAAAAAAAAAAAAAAAAAANHR0QDS0tIAsrKyAKOjowCmpqYAAAAAAM7Ozj2lpaVApKSkQKKiojrAwMCSy8vL/76+vv68vLz+zc3N/dLS0i7Q0NAA3PX+AN31/iva9P780PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/jLG+P4xxvj+Mcb4/i7F+P5Uz/n+luH7/4Hb+4Mlw/g7Mcb4QDbH+ECb4vtB1/P9Ng289wAuxfgAV9D5AJvi+wCW4fsAAAAAAAAAAAAAAAAAud7EAL3gxwCw2rwBdr+KAXO+iAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADR0dEA1dXVAMDAwACjo6MAsLCwANnZ2TOzs7NWo6OjU6WlpVOsrKxjvr6++qWlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+09PTLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zHG+P8wxfj/Mcb4/zLG+P8xxvj/NMb4/3PY+v+R4PvpN8f4Vi7F+FNa0PlWruf8K07O+QAuxfgAd9j6AKDk+wCW4fsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANHR0QDV1dUAycnJAK+vrwDk5OQbwsLCaqKiomiioqJju7u7za2trf+kpKT/paWl/6Wlpf+kpKT/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/L8X4/y/F+P8yxvj/MMX4/0jM+f9i0/nALMX4Yi3F+Gh82vpp0vH9EkbM+QCK3vsAm+L7AJfi/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC6uroAurq6AP///wfMzMx4o6OjebGxsaizs7P/pKSk/6Wlpf+kpKT/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Mcb4/zDF+P8yxvj/MMX4/1bQ+f9JzPmeM8f4e5Df+3P///8AYdP5AGPT+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAElJSQC5ubl/qqqqoLW1tf+lpaX/paWl/6SkpP+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/MMX4/zHG+P8zxvj/WND5/z3J+Jtk0/l3WND5AMzw/QDJ7/0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaUApaWli6ysrP2lpaX/pKSk/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8vxfj/NMf4/z/K+PZa0fmr0fH9cc3w/QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlAKWlpY2lpaX7paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/MMb4/z3J+P9f0vmyW9H5ADHG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWKpaWl+6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Mcb4/zDF+PUxxvh5Mcb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpbClpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JsyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mTLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxviZMsb4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+JkyxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlsKWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4mzLG+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWIpaWl9qWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+K9r0/v3Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Qzvn/TM35/0nM+f9GzPn/Q8v5/0DK+f8+yvj/PMn4/zrI+P84yPj/N8f4/zXH+P81x/j/NMf4/zPG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+PMzxvh3M8b4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpQClpaXFpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf7S0tIu0dHRANz1/gDd9f4r2vT+/dDx/f/G7/3/vOz9/7Lp/P+p5/z/oOX8/5ji+/+Q4Pv/id77/4Lc+/972vr/dNj6/27X+v9o1fr/YtP6/17S+f9Z0fn/VM/5/1DO+f9Mzfn/Scz5/0bM+f9Dy/n/QMr5/z7K+P88yfj/Osj4/zjI+P83x/j/Ncf4/zXH+P80x/j/M8b4/zPG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P82x/j/Qsr4skDK+AAzxvgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpXulpaX4pKSk/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+oqKj/rKys/7Ozs/+9vb3/zc3N/tLS0i7R0dEA3PX+AN31/iva9P790PH9/8bv/f+87P3/sun8/6nn/P+g5fz/mOL7/5Dg+/+J3vv/gtz7/3va+v902Pr/btf6/2jV+v9i0/r/XtL5/1nR+f9Uz/n/UM75/0zN+f9JzPn/Rsz5/0PL+f9Ayvn/Psr4/zzJ+P86yPj/OMj4/zfH+P81x/j/Ncf4/zTH+P8zxvj/M8b4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Mcb4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8wxfj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8xxvj/LsX4/zzJ+PJq1fltaNT5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlAKampne3t7f7p6en/6Wlpf+lpaX/paWl/6Ojo/+kpKT/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/6ioqP+srKz/s7Oz/729vf/Nzc3+0tLSLtHR0QDc9f4A3fX+LNr0/v/Q8f3/xu/9/7zs/f+y6fz/qef8/6Dl/P+Y4vv/kOD7/4ne+/+C3Pv/e9r6/3TY+v9u1/r/aNX6/2LT+v9e0vn/WdH5/1TP+f9Rzvn/TM35/0nM+f9GzPn/Q8v5/0HK+f8/yvj/Pcn4/zrI+P85yPj/OMf4/zbH+P81x/j/NMf4/zTG+P8zxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P9Cyvj/XNH5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/YtP5/2LT+f9i0/n/Y9P5/1LP+f8xxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/y7F+P8uxfj/L8X4/y/F+P8vxfj/L8X4/y/F+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8yxvj/Msb4/zLG+P8wxfj/LcX4/zHG+P8yxvj/Msb4/zvI+P9v1/r1M8b4aljQ+QBm1PkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUAY2NjANLS0mqqqqp5pqameaSkpHaxsbGlvr6+/7Kysv+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/qKio/6ysrP+zs7P/vb29/83Nzf/S0tIv0dHRANz1/gDd9f4U2vT+eNDx/XnG7/15vOz9ebLp/Hmp5/x5oOX8eZji+3mQ4Pt5id77eYLc+3l72vp5dNj6eW7X+nlo1fp5YtP6eV7S+XlZ0fl5VM/5eVHO+XlMzfl5Scz5eUfM+XlEy/l5Qcr5eT/K+Hk9yfh5O8j4eTnI+Hk4x/h5Nsf4eTbH+Hk1x/h5NMb4eTTG+Hkzxvh5M8b4eTPG+Hkzxvh5Msb4eVfQ+XmU4ft5oeT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mg5Pt5oOT7eaDk+3mj5ft5fNr6eTDF+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkzxvh5M8b4eTPG+Hkyxvh5Msb4eTLG+Hkyxvh5Msb4eTLG+Hktxfh1eNn623HX+v9p1fr/atX6/2rV+v9r1fr/XNH5/zLG+P8zxvj/M8b4/zPG+P8zxvj/M8b4/zPG+P8zxvj/Msb4/zLG+P8yxvj/M8b4/zPG+P8zxvj/Mcb4/1PP+f9/2/r/Vc/5mzDF+Hcyxvh5SMz5etPy/WIhwfcAM8b4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADT09MAz8/PAKmpqQCmpqYAr6+vAOHh4RrX19dnv7+/ZKWlpWSlpaVkpaWlZKWlpWSlpaVkpaWlZKWlpWSlpaVkpaWlZKampmSoqKhkrKysZLOzs2S9vb1kzc3NZNLS0hLR0dEA3PX+AN31/gDa9P4A0PH9AMbv/QC87P0Asun8AKnn/ACg5fwAmOL7AJDg+wCJ3vsAgtz7AHva+gB02PoAbtf6AGjV+gBi0/oAXtL5AFnR+QBUz/kAUc75AEzN+QBJzPkAR8z5AETL+QBByvkAP8r4AD3J+AA7yPgAOcj4ADjH+AA2x/gANsf4ADXH+AA0xvgANMb4ADPG+AAzxvgAM8b4ADPG+AAyxvgAVM/5AI3f+wCa4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJni+wCZ4vsAmeL7AJvj+wB32foAMMX4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADLG+AAyxvgAMsb4ADLG+AAyxvgAMsb4AFfQ+QDg9f5Dr+j8ZqHk+2Si5PtkouT7ZKPl+2SG3fpkMcb4ZDPG+GQzxvhkM8b4ZDPG+GQzxvhkM8b4ZDPG+GQyxvhkMsb4ZDLG+GQzxvhkM8b4ZDPG+GQwxfhkddj6ZMvw/WX///8RTc35ADLG+ABGy/kAxu79AMzw/QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADS0tIA0tLSANPT0wC9vb0ApaWlAKWlpQClpaUApaWlAKWlpQClpaUApaWlAKWlpQClpaUApqamAKioqACsrKwAs7OzAL29vQDNzc0A0tLSANHR0QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAzPD9AM3w/QCm5vwAmOL7AJni+wCZ4vsAm+L7AIDb+gAyxvgAM8b4ADPG+AAzxvgAM8b4ADPG+AAzxvgAM8b4ADLG+AAyxvgAMsb4ADPG+AAzxvgAM8b4ADDF+ABw1/oAv+z8ANHx/QDM8P0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADf5/oA2+P6Ar7M9QK6yfUCuMj1ArXF9AKyxPQCsMLzAq/A8wKtv/MCqr7zAqi88wKAnewCU3rmAk535gJMdeUCSnTlAklz5QJIcuUCRnHkAkZw5AJFcOQCRG/kAkRv5AJEb+QCQ27kAkNu5AJDbuQCQ27kAkNu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCRG7kAkRu5AJEbuQCQ27kAkNu5AJDbuQCQ27kAkNu5AJDbuQCQ27kAkNu5AJDbuQCQ27kAkNu5AJDbuQCQ27kAkNu5AJDbuQCQ27kAkNu5AJOd+YCnbTxAqC28QKgtvECoLbxAqC28QKgtvECoLbxAqC28QKgtvECoLbxAqW68gLM2PgBztr4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0tLSANXV1QDAwMAAo6OjAKSkpACkpKQApKSkAKWlpQCqqqoA2dnZAdLS0gjS0tIJ09PTCcLCwgmjo6MJpKSkCaWlpQmsrKwJy8vLCdfX1wLo7/8A4+n7CNnh+QnN2fgJw9H2CbrJ9QmwwvQJqLzyCZ+18QmYr/AJkKnvCbbG9BLX4PnAvMr11LfH9dO1xfTTssP006/B9NOtwPPTrL7z06m989OnvPPTpbry036c7NNTeubTTnfm00x15dNKdOXTSXPl00hy5dNGceTTRnDk00Vw5NNEb+TTRG/k00Rv5NNDbuTTQ27k00Nu5NNDbuTTQ27k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNEbuTTRG7k00Ru5NNDbuTTQ27k00Nu5NNDbuTTQ27k00Nu5NNDbuTTQ27k00Nu5NNDbuTTQ27k00Nu5NNDbuTTQ27k00Nu5NNDbuTTQ27k00535tOasfDTnLPw05yz8NOcs/DTnLPw05yz8NOcs/DTnLPw05yz8NOcs/DTobfx1cXT97VqjOkMRW/kCUVv5AlFb+QJRW/kCUVv5AlFb+QJRG7kCURu5AlEbuQJRG7kCURu5AlEbuQJRG7kCUNu5AlDbuQJQ27kCUFt5AmIo+4Jo7jxCaG38Qmht/EIxNL2AEVv5ABFb+QARG7kAERu5ABDbuQAQWzkAIOg7QCpvfIAobjzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALq6ugC4uLgApqamAKSkpACysrIA39/fBcHBwRKioqIRpKSkEaSkpBGkpKQRpaWlEaSkpBG7u7sjzc3N187OzuLPz8/iv7+/4qOjo+KkpKTipaWl4qysrOLLy8vh19fXKOjv/wzj6fvS2eH54s3Z+OLD0fbiusn14rDC9OKovPLin7Xx4piv8OKQqe/iiqTu442n7v6FoO3/f5zs/3uZ7P92lev/cZLq/26P6v9qjOn/Z4np/2SH6P9hhej/Wn/n/1J55v9QeOb/Tnbl/0x15f9KdOX/SXLl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RnDk/1B35v9QeOb/UHjm/1B45v9QeOb/UHjm/1B45v9QeOb/UHjm/1B45v9ReOb/U3rm/UVv5OJFb+TiRW/k4kVv5OJFb+TiRW/k4kVv5OJEbuTiRG7k4kRu5OJEbuTiRG7k4kRu5OJEbuTiQ27k4kNu5OJDbuTiQm3k4oKe7eKbsvDimbHw4piw8M5miekbRW/kEUVv5BFEbuQRRG7kEUNu5BFAbOQRh6LtEsXT9gNaf+cARG7kAE935gCcs/AAoLbxAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACkpKQAjIyMALq6uhmmpqYdpKSkHZycnBjGxsZevb2986Ojo+6kpKTupKSk7qSkpO6lpaXupaWl7qWlpe+oqKj/qKio/6ioqP+np6f/paWl/6Wlpf+mpqb/ra2t/8zMzP/X19cu6O//DuPp++7Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+Ko+7/g5/t/3ya7P93lev/cpLr/22O6v9oi+n/ZIfo/2CE6P9dgef/WX/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/SnPl/0x05f9MdOX/S3Tl/kVv5O9Fb+TuRW/k7kRu5O5EbuTuRG7k7kFt5O58muzwhKDtTzhl4hpDbuQdUHjmHqW68hg7Z+MARG7kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApKSkAKSkpACnp6cqtLS036ampvekpKT2paWl9qampvmmpqb/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0dx5P9GcOT4RG7k9kRu5PZNduX4iqXu1Edw5CFEbuQARG7kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANHR0QDJyckAoqKiLqSkpN2lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RG7k0Dxo4yWlufIAz9r4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1dXVANjY2DSpqanYpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9EbuT/WX7nzPP2/Svc5PoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAwMAAwcHBsqysrP+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Nt5P9ihuj/nbTxnZqx8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKSkpACkpKSupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Nu5P9Aa+OZQGzjAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmUVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+SZRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5JlFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/kmkVv5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaUhpaWly6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5L1Fb+QbRW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpQClpaUcpaWl0Kenp/+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/Rm/k/0ly5f9GcOTBRW/kFUVv5ABFb+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpQCxsbEaysrK0KioqOmlpaXtpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6ampv+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Ru5P9Fb+T/Rm/k/0935f9ReObslK3vxEx05RJFb+QARW/kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAP///wDQ0NALqampC6ampjCmpqbapaWl2qWlpeulpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pqam/62trf/MzMz+19fXLujv/w7j6fvt2eH5/83Z+P/D0fb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9EbuT/RG7k/0Vv5P9JcuT/Vnzm/0t05eVKc+XbuMn0zZau8BujuPELL1/hAEZw5AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAkpKSAM7OzgCmpqYApqamAaampgWzs7MApqamU6amptKlpaXKrKys8KioqP+lpaX/paWl/6Wlpf+kpKT/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/ra2t/8zMzP7X19cu6O//DuPp++3Z4fn/zdn4/8PR9v+6yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+KpO7/g5/t/32a7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9EbuT/Q27k/0Vv5P9Fb+T/SHHk/1R65v9SeebrQ23kyl+D58yzxfPOy9f3NAAAyALAz/YF2eL5AMLQ9gAsMUEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKampgCmpqYApqamAMzMzADU1NR2s7Ozv6SkpLqlpaW6p6enwLGxsf+rq6v/paWl/6Wlpf+lpaX/pKSk/6Wlpf+tra3/zMzM/tfX1y7o7/8O4+n77dnh+f/N2fj/w9H2/7rJ9f+wwvT/qLzy/5+18f+Yr/D/kKnv/4qk7v+Dn+3/fZrs/3eW6/9ykuv/bY7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1R75v9Seeb/UHjm/0525f9MdeX/S3Tl/0pz5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Ru5P9CbeT/RG7k/0Vv5P9Fb+T/Rm/k/1J55v9dguf+R3DkvURu5LpSeea6h6PtwKa68WeYsPAAX4TnALbH9ADa4/kA0dz4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0tLSANPT0wCzs7MApKSkAKenpwDq6uoK0NDQnbm5uaampqampaWlpqSkpKOvr6/Yt7e3/7Ozs//Ly8v/19fXL+jv/w7j6fv02eH5/83Y+P/D0Pb/usn1/7DC9P+ovPL/n7Xx/5iv8P+Qqe//iqTu/4Of7f99muz/d5br/3KS6/9tjur/aIvp/2SH6P9hhOj/XYLn/1p/5/9Xfef/VHvm/1J55v9QeOb/Tnbl/0x15f9LdOX/SnPl/0hy5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9DbeT/Qm3k/0Vv5P9Fb+T/RW/k/0Vv5P9Eb+T/U3rm/2mL6f9YfufQQ27ko0Vv5KZHceSmcZLqp6K38Zb///8DRG7kAFJ55gCHou0AprrxAKO48QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApKSkAKSkpACpqakAz8/PANHR0QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0tLSANTU1ADPz88AuLi4AKampgClpaUAt7e3ANfX10fW1taXvLy8ksrKypHX19ca6O//COPp+4fZ4fmQ0dz4rczY+P+5yfX/sML0/6i88v+ftfH/mK/w/5Cp7/+Hou7/gZ3t/3uY7P93luv/cpLr/22O6v9oi+n/ZIfo/2GE6P9dguf/Wn/n/1d95/9Ue+b/Unnm/1B45v9OduX/THXl/0t05f9Kc+X/SHLk/0hx5P9HceT/RnDk/0Zw5P9GcOT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Jt5P9CbOT/QWzj/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/2WI6P9vj+r/TXXln0Vv5JFFb+SSRW/kkkNu5JJtj+qSq77yl6/B8ztqjOkARW/kAEdx5ABwkeoAn7XwAKW58QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOXMqgDjx6IAz5xbAM6YVgDOmFYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKSkpACkpKQApKSkcqqqqoTS0tJrnp6eAKOjowC2trYA1NTUANHR0QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADS0tIA0tLSANPT0wC8vLwAysrKANfX1wDo7/8A4+n7ANvj+QDv8/0X2OH5frnJ9H2wwvR9qLzyfZ+18X2Yr/B9kqrvf7TE9PKmuvL/m7Hw/3iX6/9zk+v/bo7q/2iL6f9kh+j/YYTo/12C5/9af+f/V33n/1J55v9Pd+b/TXbl/0115f9MdeX/S3Tl/0py5f9IcuT/SHHk/0dx5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9CbeT/Qm3k/0Jt5P9DbeT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Zw5P9IcuT/cpLq/3uZ6/+Goe3qRG7kfEVv5H1Fb+R9RnDkfUZw5H1Fb+R9kqvvfau+8nj///8GSnPlAEVv5ABFb+QAQ27kAGyN6QCmuvEAo7jxAKO48QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADly6kA5s2sANWpcQDNl1QArVAAAOXKqHPPnFuEzphWas6ZVgDOmVYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACkpKQApKSkAKSkpH+kpKT8p6en/7W1tfSlpaWYo6Ojl7e3t5zY2NhMuLi4AKOjowDExMQA1dXVANHR0QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4un7AObs/ADX4PkAucn0ALDC9ACovPIAn7XxAJiv8AB6mOwA6e37V8vW92i6yfRoepjraHOT62huj+poaIvpaGSH6GhhhOhoXYLnaFp/52hbgOdshaHt8oei7f+Bnu3/Y4bo/0115f9LdOX/SnPl/0ly5P9IceT/R3Hk/0Zw5P9GcOT/RnDk/0Vv5P9Fb+T/RG7k/0Jt5P9CbeT/Qm3k/0Jt5P9DbuT/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Ru5P9CbeT/Qm3k/0Jt5P9CbeT/Qm3k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Zw5P9GcOT/RnDk/3WU6/9+m+z/fpvs/3mY6+lFb+RoRW/kaEVv5GhFb+RoRW/kaEVv5GhGcORoRnDkaEt05Wiit/Fos8Tzad/n+lBQeOYARW/kAEVv5ABGcOQARnDkAEVv5ACNp+4ApLnxAKO48QCjuPEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADx5NMA8ubXAO7eyQDcuIoAzZZTANiueQDo0bNZ1apynM2XVJfPmlmb1qt1+86aWf/OmVb2zplWcc2YVgDNmFYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKSkpACkpKSCpaWl+aWlpf+lpaX/pKSk/6Wlpf+kpKT/q6ur/6+vr9ukpKSpo6OjrMXFxa3b29shtbW1AKSkpACnp6cAv7+/ANHR0QDR0dEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOLo+gDg5/oAxdL2ALbG9AB6mOsAc5PrAG6P6gBoi+kAZIfoAGGE6ABdgucAWn/nACpa4QCzxfNIscPzVKm98lN0lOpTTXXlU0x15VNLdOVTSXLkU0hx5FNHceRTRnDkU0Zw5FNGcORTRW/kU0Fs41BniemChaHt/4Wg7f+FoO3/hqHt/3CR6v9NdeX/RW/k/0Zw5P9GcOT/RnDk/0Zw5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Ru5P9DbuT/RG7k/0Ru5P9EbuT/RG7k/0Ru5P9EbuT/RG7k/0Ru5P9EbuT/RG7k/0Ru5P9EbuT/RG7k/0Ru5P9EbuT/RG7k/0Ru5P9EbuT/RG7k/0Ru5P9EbuT/RG7k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Vv5P9Fb+T/RW/k/0Zw5P9GcOT/RnDk/0Zw5P9EbuT/W4Dn/4ai7f+FoO3/haDt/4Wg7f+Foe3/YITodkNt5FFFb+RTRW/kU0Vv5FNFb+RTRW/kU0Vv5FNGcORTRnDkU0Zw5FNHceRTm7LwU6y/8lOrv/JUrsDyQ0Fs4wBFb+QARW/kAEVv5ABFb+QARW/kAEZw5ABGcOQAS3TlAJuy8ACrvvIA0Nv4ANHc+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA5cupAOXKqADatIMAzppYANu0hAD28OYh7+DMrdy5i6zNllOszphVqdSmbOPQn2D/zphW/86ZV//NmFX/zplX/86ZV//OmVf0zZhWdM2YVgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADR0dEAnp6eAKWlpcWlpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/6Wlpf+kpKT/ra2t/6ioqM6lpaW+pKSkv6enp7++vr7C0dHRi9vb2wClpaUBo6OjAbCwsAHU1NQB4+PjAN/f3wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAqr7yAKq+8gCpvfIAobfxAHGR6gBNdeUATHXlAEt05QBJcuQASHHkAEdx5ABGcOQARnDkAEZw5ABFb+QAVnzmANHb9w2sv/JBrL/yQKy/8kCtwPJAiqXtQFJ55UBFb+RARnDkQEZw5EBGcORARnDkQEVv5EBFb+RARW/kQEVv5EBFb+RARW/kQEVv5EBFb+RARW/kQEVv5EBFb+RARW/kQEVv5EA2Y+I6mrLwoJuy8P+Kpe7+i6bu/oum7v6Lpu7+i6bu/oum7v6Lpu7+i6bu/oum7v6Lpu7+i6bu/oum7v6Lpu7+i6bu/oum7v6Lpu7+i6bu/oum7v6Lpu7+i6bu/oym7v99m+ygO2fjOkVv5EBFb+RARW/kQEVv5EBFb+RARW/kQEVv5EBFb+RARW/kQEVv5EBFb+RARW/kQEVv5EBFb+RARnDkQEZw5EBGcORARnDkQERu5EBoiulAr8HzQKy/8kCsv/JArL/yQKy/8kDu8vsIUHjmAEVv5ABFb+QARW/kAEVv5ABFb+QARW/kAEZw5ABGcOQARnDkAEdx5ACUrO8ApLnxAKO48QCjuPEAo7jxAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADly6kA5s2tAOHCmgHTpGkBzZdUAc6YVgFtAAAA5cqomdq0g8HOmli/zphVvtGfYM7XrHb/0qFl/86YVv/OmVf/zphW/86ZVv/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeyzplXAM6YVgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANHR0QDS0tKNr6+v+KSkpP+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/paWl/6Wlpf+lpaX/paWl/6qqqv+srKz1paWlz6WlpdCjo6PQsLCw0NPT09Ph4eE03t7eAPbu5AD27eIH8+fYB/Xp2wf27OAF8+fXAOjPrwDlyacA48SeAODAlwDlyagA7NnBAOzZwgDv28QACgkIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACjuPEAo7jxAKO48QCjuPEAo7jxAKS58QCEoOwAUXjlAEVv5ABGcOQARnDkAEZw5ABGcOQARW/kAEVv5ABFb+QARW/kAEVv5ABFb+QARW/kAEVv5ABFb+QARW/kAEVv5ABFb+QARW/kAGyN6gDx9f0VwdD1MKq+8i+sv/IvrL/yL6y/8i+sv/IvrL/yL6y/8i+sv/IvrL/yL6y/8i+sv/IvrL/yL6y/8i+sv/IvrL/yL6y/8i+sv/IvrL/yL6y/8i+sv/Ivq7/yMLbH9BVfg+gARW/kAEVv5ABFb+QARW/kAEVv5ABFb+QARW/kAEVv5ABFb+QARW/kAEVv5ABFb+QARW/kAEVv5ABGcOQARnDkAEZw5ABGcOQARG7kAGWI6ACmuvEAo7jxAKO48QCjuPEAo7jxAKO48QCjuPEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALKegwDmzKoA5cuqAOPGoQDVqnMAzZdUAM2YVQDOmFYAzplXAN25iwDly6oG5MmnB9CeXgfNmFYHzphWB6I5AALkyKRI4MCY1dOkadDNl1TQzphW0M6ZV9DSoWT50J5g/86ZV//OmVf/zplX/82YVf/OmFb/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV/bOmFZ8zphWAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0tLSANPT06+xsbH/pKSk/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+mpqb/vLy8/8nJyUDHxsYA9u7kDvbt4s/z59jf9Oja5PXq3Z/lyKQK6M+vEOXJphDjxJ4Q4MCXEOXKqRDt2sMQ7dvGDv///wDZsX0A2K54ANerdADVqXEA1KZsANmygADlyqgA6NGzAPDizwDz6NkA8ubWAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0dz4ANTe+AC3yPQAorfxAKO48QCjuPEAo7jxAKO48QCjuPEAo7jxAKO48QCjuPEAo7jxAKO48QCjuPEAo7jxAKO48QCjuPEAo7jxAKO48QCjuPEAo7jxAKO48QCjuPEAo7jxAKO48QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADx5NMA8ubXAO7eyADly6oA4cGZANOkaQDNl1QAzphWAM6YVgDOmFYAz5tbAPr69QHmzq4P5MikENaqdBDNl1QQzZhVEM6YVhDOmVcQypBIDePHoq/jxqHj0J1e382YVt/OmFbfzplX38+bW+rRn2D/z5pZ/86ZV//OmVf/zplX/86ZVv/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5vOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADQ0NAA0dHRrrCwsP+kpKT/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwgD27uQQ9u3i7vPm1//w4c3/7tvD+urUuOvoz6/s5cmn7OPEn+zhwJjs5Mil7OrVu+zq1bva4L6VJtmwfRvYrngb16t0G9WpcRvUpmwb2bOBG+bNrRvq1Lkb8+fYGv///wHTo2kA0Z9gANCdXgDQnF0A0JxcAM+bWwDOmloAzZlXAN+9kgDmzKwA5suqAOXLqgDly6oA/+vFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA5syqAOXLqQDly6kA5cupAObMqwDcuIoAzJZSAM2YVQDNmFUAzphWAM6YVgDOmFYAzplWANKiZwD///8D8OPRG+fPsBvixJ4b06VqG8yXUxvOmFYbzphWG86YVhvOmFUa2K56L+LFoOLgwZjs1ahw7M2YVOzOmFbszphW7M6ZV+zOmVfsz5xc+9CdXf/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALi4uAC4uLiuqqqq/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/gvZP/3ruP/923if7bs4L22bB99diuePXXq3T11alx9dSmbfXYsHz14sOe9eXJp/Xr173v3ruQQtCdXyjRn2Ap0J1eKdCcXSnQnFwpzptaKc6aWinNmVcp4MGXKenRsynoz7Ep59CyJaE7AADOmlgAzplYAM6ZWADOmVcAzphWAM6YVgDOmFYAzphWAM2YVQDNmFUAzZhVAM2YVQDNl1QA0J9gAN67kADlzKoA5cupAOXLqQDly6kA5cupAOXLqQDly6kA5cupAOXLqQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD9790A8uXVAPDhzgDmzKsA5cupAOXLqQDly6kA5cupAOXLqQDlzKoA3bmMAM+dXgDNmFQAzZhVAM2YVQDNmFUAzZhVAM6YVgDOmFYAzphWAM6YVgDOmFYAzplXAM6ZVwDPmlkA////AefQsSfn0LAp6NGzKd27jynMllIpzZhVKc2YVSnOmFYpzphWKc6YVinOmVYpzJVQJ9++lE7p0rX04cOc9d26jvXSomb1zZdU9c6YVvXOmFb1zphW9c6ZV/XOmVf2z5ta/8+bWv/Omlj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpWr/06Ro/9OiZv/SoGP90Z9i/NGfYPzQnV780Jxd/NCcXPzPm1v8zpta/M6ZWPzbtoX84cGZ/OHAl/zfv5bs0qJlRM6aWDrOmVg6zplYOs6ZVjrOmFY6zphWOs6YVjrOmFY6zZhVOs2YVTrNmFU6zZhVOs2XVDrQn2E637+VOujRsjrn0LE659CxOufQsTrn0LE659CxOufQsTro0bIxxYU2AM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwCLCQAA8+nbNejRszrn0LE659CxOufQsTrn0LE659CxOufQsjrevJE60J5eOs2XVDrNmFU6zZhVOs2YVTrNmFU6zphWOs6YVjrOmFY6zphWOs6YVjrOmVc6zplXOs6ZVjnUpWtN4L+W9ODAlvzgwZj82bF+/M2XU/zNmFX8zZhV/M6YVvzOmFb8zphW/M6ZVvzOmVf8zplX/c6aWP/Omlj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWf/Pmlj/z5pY/86aWP/Omlj/zppY/86ZWP/OmVj/zplX/86YVv/OmFb/zphW/86YVv/NmFb/zZhW/82YVv/NmFb/zZhV/9CdXv/ZsX//3r2S/968kf/evJH/3ryR/968kf/evJH/3ryR/927jurPnFxRzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTM6ZV0zOmVdMzplXTNKiZlfly6nz372S/968kf/evJH/3ryR/968kf/evJH/3r2R/9iwfP/PnFz/zZhV/82YVv/NmFb/zZhW/82YVv/OmFb/zphW/86YVv/OmFb/zphW/86ZV//OmVf/zplX/86ZV//OmVb/zplW/86ZVv/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86YVv/NmFX/zZhV/82YVf/NmFX/zZhV/82YVf/NmFX/zphV/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/82XVP/NmFX/zZhV/82YVf/NmFX/zZhV/82YVf/NmFX/zphW/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApaWlAKWlpa6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV5nOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlrqWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplXmc6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKWlpQClpaWupaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVeZzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApKSkAKSkpK6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplW/82YVZnNmFUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC3t7cAuLi4s6qqqv+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZVv/RoGP/2K57ntiueQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANXV1QDX19dbq6ur5aSkpP+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zphW/9Okad3q1LlP58+xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0tLSAMvLywC+vr7Eqqqq/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//QnV7/1advsNy3igDmzKwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1tbWANXV1UipqanppaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/8+cXN7ctog+27SGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADS0tIA1tbWAKSkpEKlpaXspaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVfizphWN9iuegDasoIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlAKWlpT6lpaXvpaWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX5c6ZVzPOmVcAzplXAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAClpaUApaWlAKWlpTylpaXvpqam/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zppY/86ZWOfOmVcwzplXAM6ZVwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKKiogClpaUA7u7uALS0tDy1tbXppaWl8qWlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/9CeX//XrXjn1KduL9y4hwDOmVcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKampgC0tLQAxsbGAsDAwAqkpKROqKio8aioqP+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zphW/9CeXv/Pm1rp6M+x3O3bxTH///8A1advANujXgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALCwsAC/v78Ap6enAOvr6wDS0tJVvLy806qqquypqan/pKSk/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zphV/9CeX//Qnl/o3LiK0ubMq0Xy4dQC9u3kAfHj0gC6mW8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0dHRANbW1gDT09MA1NTUaba2tsGurq7xqKio/6Wlpf+lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+lpaX/pKSk/7m5uf/FxcU/w8PDAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/9CdXv/Sombr2bF+wejRslrmzq0A6NK0AOXMqwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAANLS0gDU1NQAw8PDANTU1Hmvr6+tpaWlrqysrP6lpaX/paWl/6Wlpf+lpaX/paWl/6Wlpf+kpKT/ubm5/8XFxT/Dw8MA9u7kEPbt4u3z5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//Nl1T/zplX/86ZV/nOmFar1alyrujRsmvgwJcA6NGyAObNrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADS0tIA0tLSAK+vrwD///8Au7u7h6amppSlpaWspaWl/6Wlpf+lpaX/paWl/6SkpP+5ubn/xcXFP8PDwwD27uQQ9u3i7fPm1//w4Mz/7drB/+rUuP/oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/82XVP/OmFb/zppZ/9u0hf/Qnl+gzppYfs2XVADVqXEA58+vAObNrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAL29vQC6uroApqamAKenpxOmpqaBpKSkfK2trburq6v/pKSk/7i4uP/ExMQ/wsLCAPbu5BD27eLt8+bX//DgzP/t2sH/6tS4/+jPr//lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmFb/zphV/86ZV//NmFX/2rOC/9erdqXOmlh+797Lef///wPPnFwAzppYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACmpqYApqamAKampgCsrKwAw8PDKbGxsW+hoaFnzMzM2NXV1UXU1NQA9u7kEfbt4vPz5tf/8ODM/+3awf/q1Lj/6M+v/+XJp//jxJ//4cGZ/9+9kv/duYz/3LaH/9uzgv/ZsH3/2K55/9erdf/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/82YVf/OmVf/zphW/9Okaf/asoDIzZZTZ82XVGvnz7Fu////F9ardADt2sQA9OrfAPLl1gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALy8vAC+vr4AsbGxALKysgDl5eU64uLiGOPj4wD37+UF9ezgZPPm1/3w4Mz/7dnB/+rUt//oz6//5cmn/+PEn//hwZn/372S/925jP/ctof/27OC/9mwff/Yrnn/16t1/9apcv/Vp27/1KZs/9Okav/To2f/0qFl/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1d/9CcXP/Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmFb/zplX/86ZV//PnFz/3LiJ78+cXFzNmFVX1613WuvYvjHVqG8AzZdUAObLqwD17OIA8uXWAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4ODgAODg4ADg4OAA4ODgAPXs3wDt2MEC8ubWQe/fyz/x4s9+8OHN/+nTtv/lyaf/48Sf/+HBmf/fvZL/3bmM/9y2h//bs4L/2bB9/9iuef/Xq3X/1qly/9Wnbv/Upmz/06Rq/9OjZ//SoWX/0qBj/9GfYv/Rn2D/0J5f/9CdXv/QnV3/0Jxc/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aWP/Omlj/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplW/9q0g//Yr3xwzZdTQdCeX0Tnz647wXwoAM2YVQDWq3UA58+wAObNrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8+fYAPPn2QDz5tYA8eLPAPny6wzz59cz6tW5MuXJpjLhwpsu7Ne/wOfNrf3eu5D53LaH+duzgvnZsX762K56/9esdv/WqXL/1adu/9SmbP/TpGr/06Nn/9KhZf/SoGP/0Z9i/9GfYP/Qnl//0J1e/9CdXf/QnFz/z5tb/8+bWv/Pm1r/z5pZ/8+aWf/Omln/zppY/86aWP/OmVj/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//Omln/zplX+s6ZV/nOmVf50J5e+du0hP7gv5Wwy5JLLM6ZWDLNmFYy4MGYMvjz6gjSoWQA0J5eAOTJpgDmza0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD16t0A9uvfAPPl1QDq1LgA5cmmAObKqQDy49MY6tO2I968kiLctoci2rB9IOPGokvmzKzy3LeI8dWpcfHVp27x1KZs8dWnbvvUpmz/0qJm/9KgY//Rn2L/0Z9g/9CeX//QnV7/0J1c/9CcW//Pm1v/z5ta/8+bWv/Pmln/z5pZ/86aWf/Omlj/zppY/86ZWP/OmVj/zplY/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zppY/8+cXP/Pm1r6zplX8c6ZV/HOmljxzppY8d69ke3asoE+zZdUIc6ZVyLRn2Ei376UI+rVuhXVp24AzplYAM2YVgDfvZIA6NK0AObNrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8N/MAPDfzADp0bQA3ryRANy2hwDduYsA9erfA+rTuBXduo0V1ahxFdWnbhXJjkUQ8ODLourStevWqXHm0qBi5tGfYubRn2Dm0J5f5tGfYO/TomX/0Z9g/8+bW//Pm1r/z5ta/8+aWf/Pmln/zppZ/86aV//OmVf/zplY/86ZWP/OmVj/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVb/zplW/86ZV//OmVf/zplX/86ZV//OmVf/zplX/9CcXP/RnmD/z5pZ7c6ZV+bOmVfmzplX5s6YVubTpWrm5Mil7eLFn5HDgTAPzplXFc6aWBXOmlgV4sagFf7//wLQnV4AzplXANCfYADeu48A5s6tAObNrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOzXvgDs2MAA6dG0AN25jADVqXEA1aduAOTGoQD27N8I7dm/DNaqcwvSoGIL0Z9iC9GfYAvBfisH48aiSufNrN7btYTZzppY2c+bWtnPm1rZz5pZ2c+aWdnPm1vc06Vq/9KiZv/Rn2L/zplY/86ZWP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmFX/zphW/86YVv/OmVb/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zphW/86YVv/OmFb/zphW/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/0aBi/9KiZf/TpGn+zppY286ZV9nOmVfZzplX2c6ZV9nNl1XZ3LeI2eXLqdvhwps7xYY4CM6ZVwvOmVcLzphWC9SmbQvnzq8M58+vB9u0hADOmVcAzppYAM6aWADhw5sA6NGzAOjPrQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOfOrgDnzq4B6M+wBNy2hwTOmlgEz5taBM+bWgTPmlkEzZVRBOzXvxTw4M2+5s2syd++lMnOmFfJzplYyc6ZV8nOmVfJzplXyc6ZV8nOmVfJz5pZzNWpcf/UpWv/1KVr/9KhZP/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVb/zZhV/86YVf/OmFX/zphV/86YVf/OmFX/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86YVf/OmFX/zphV/86YVf/OmFX/zZhV/86ZVv/OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//Somb/1KVr/9Sla//VqHD9zppYys6ZV8nOmVfJzplXyc6ZV8nOmVfJzplXyc6ZV8nhwZnJ5s2tyfDhzrXnza4NzplXBM6ZVwTOmVcEzplXBM2XVATduIsE582tBObMqwHmzKsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD059cA8+fYAPDhzwDnzq4A4L6VAM6YVwDOmVgAzplXAM6ZVwDOmVcAzplXAM+bWgD59O0J8ePRqOfNrbbnzq62372Sts2YVbbOmVe2zplXts6ZV7bOmVe2zplXts6ZV7bOmVe2zplXts6ZV7bOmVe2zphWtNKhZNjVqXH/1alx/9Wpcf/VqXH/1alx/9Wob//Pmln/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//OmVf/zplX/86ZV//Pm1r/1ahw/9Wpcf/VqXH/1alx/9Wpcf/VqXH/0aBi0c6YVrTOmVe2zplXts6ZV7bOmVe2zplXts6ZV7bOmVe2zplXts6ZV7bOmVe2zphWtuHBmLbnza22586vt/Lk05////8DzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAOHCmwDnzq4A8ePRAPLm1gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA7uLSAPPm1wDx4tAA5s2tAOfNrQDfvZIAzZhVAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDasoAA6NCyQefOrqjnzq6i586uoufOrqLnzq6i5cupotCdXqLOmVeizplXos6ZV6LOmVeizplXos6ZV6LOmVeizplXos6ZV6LOmVeizplXotGgYqLmzKyi586uoufOrqLnzq6i586uoufOrqfp0bQz2K97AM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmFYA4cCYAObNrADnzq4A8ePSAPLl1QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAObMqwDmzKsA5syrAObMqwDmzKsA5syrAObMqwDlyaYA0J1eAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcAzplXAM6ZVwDOmVcA0aBiAOXLqQDmzKsA5syrAObMqwDmzKsA5syrAObMqwDmzKsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAgAEIAAAAAAAAAAAAAEAMAAAAAgAQAAAAgAAIAQQAABMQCogBRO8lgSCHEIgEiVCC0gdijJTzYIcDkYgjKQAAExAKiAFE7yWBIIcQgAAAAAASB2KMlPNghwORiCMpAAATEAqIAUTvJYEggAAAAAAAAAAAIoyU82CHA5GIIykAAAgAIAAhgUAAACAAAAAAAAAAAAAAAAAABAgQAMAAAAACExgLiAAAaCAAAAAAAAAAAAAAAAAAAFMAAYEQCAMiAACAgAEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAIAQQAAhMYC4gAAGgAAAAAAAAAAAAAAAAAAAAAAAGBEAgDIgAAChQ2giHFQAAAAAAAAAAAAAAAAAAAAAABjhLxwASJAAITGAuIAAAAAAAAAAAAAAAAAAAAAAAAAAABgRAIAyIAABMQCogAAAAAAAAAAAAAAAAAAAAAAAAAAAADkYgjKQACExgLiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEQCAMiAAITGAuIAAAAAAAAAAAAAAAAAAAAAAAAAAAAARAIAyIAAAoUNoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAccAEiQAACAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAITGAuAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAyIAABMQCgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYgjKQAAChQ0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQASJAAAKFDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAAoUMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBAACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBAAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAACAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAgIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEEAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAAoUAAAAAAAAAAAAAIjoBJA0MQAAAAAAAAAAAAAEiQAAExAAAAAAAAAAAIcQiASJUILSB2KAAAAAAAAAACMpAAAKFAAAAAAAABA9UgCIAAAAADFDAIiAAAAAAAAABIkAABMQAAAAAAElgSAAAAAAAAAAAAAADJTzAAAAAAAjKQACExgAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIIykAABMQCgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIgjKQAAChQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBAAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAACAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIIykAABMQCgAABO8lgSCHEIgEiVCC0gdijJTzYAAAAIgjKQAAExAKiAFE7AAAAAAAAAAAAAAAAAAAAABghwORiCMpAAAKFDYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADABIkAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgjKQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAgIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEEAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAACAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAACAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAgIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEEAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAChQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAAKFDYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADABIkAAAoUNoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcAEiQAAExAAiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGQCCMpAAITGAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAyIAABMQAAABQAAAAAAAAAAAAAAAAAAAAAAAAAcAAAAjKQAAExAAAAFE6AAAAAAAAAAAAAAAAAAAAAAghwAAACMpAAATEAAAAATvJYAAAAAAAAAAAAAAAAAA82CAAAAAIykAAICAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAABBAAAExAAAAAAAAABIIcQiAAAAALSB2KMgAAAAAAAACMpAAAKFAAAAAAAAAAAUgCI6ASQNDFDAAAAAAAAAAAABIkAAAoUAAAAAAAAAAAAAADoBJA0AAAAAAAAAAAAAAAEiQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAChQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEiQACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAITGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyIAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADIgACExgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMiAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAACAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQQAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAgIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEEAAATEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIykAABMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAjKQAAExAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMpAAAKFCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIkAAhMYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgDIgAAChQwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJAAITGAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAyIAAAoUNgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAcAEiQAAExAKgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABiCMpAAATEAqAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABGIIykAABMQCogAAAAAAAAAAAAAAAAAAAAAAAAAAAAAkYgjKQAAExAKiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGRiCMpAAATEAqIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA5GIIykAAAgAIAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAQAMAAAAAAChQ2giHAAAAAAAAAAAAAAAAAAAAAAAAADhLxwASJAAATEAqIAUQAAAAAAAAAAAAAAAAAAAAAAAAHA5GIIykAABMQCogBROAAAAAAAAAAAAAAAAAAAAAAAIcDkYgjKQAAChQ2giHFagAAAAAAAAAAAAAAAAAAAABljhLxwASJAAITGAuIAABoIAAAAAAAAAAAAAAAAAAQUwABgRAIAyIAAAoUNoIhxWpiEDgAAAAAAAAAAAAACIAwZY4S8cAEiQACExgLiAAAaCABAIYAAAAAAAAAAEKEEFMAAYEQCAMiAAAIACAAIYFAAAAhEAAAgAAAACCCAAAAAAQIEADAAAAAAAoUNoIhxWpiED1SAIjoBJA0MUMAiIAwZY4S8cAEiQAAExAKiAFE7yWBIIcQiASJUILSB2KMlPNghwORiCMpAAATEAqIAUTvJYEghxCIBIlQgtIHYoyU82CHA5GIIykAABMQCogBRO8lgSCHEIgEiVCC0gdijJTzYIcDkYgjKQAAExAKiAFE7yWBIIcQiASJUILSB2KMlPNghwORiCMpAAAKFDaCIcVqYhA9UgCI6ASQNDFDAIiAMGWOEvHABIkAA'
@@ -4732,6 +5309,8 @@ $TrustCert        = $Window.FindName('TrustCert')
 $SkipSecurityAdminChecks = $Window.FindName('SkipSecurityAdminChecks')
 $SkipAzureAdminChecks = $Window.FindName('SkipAzureAdminChecks')
 $CreateIndividualDBLevelReportsCheck = $Window.FindName('CreateIndividualDBLevelReportsCheck')
+$ReportNoteInput=$Window.FindName('ReportNoteInput')
+Set-SqlSafeExclusiveOptionsPanels @($Window.FindName('ConnectionOptionsExpander'),$Window.FindName('LimitedAccessOptionsExpander'),$Window.FindName('ReportOptionsExpander'))
 $ConnectBtn       = $Window.FindName('ConnectBtn')
 $CancelBtn        = $Window.FindName('CancelBtn')
 $TestBtn          = $Window.FindName('TestBtn')
@@ -4765,10 +5344,10 @@ $updatePlatformControls = {
     }
     $AuthDropdown.Items[0].IsEnabled = -not $isAzure
     $AuthDropdown.Items[2].IsEnabled = $isAzure
-    Update-DialogCompatibilityOptions -IsAzure $isAzure -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -TestBtn $TestBtn
+    Update-DialogCompatibilityOptions -IsAzure $isAzure -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -TestBtn $TestBtn -IsAws ([bool]$AwsPlatformRadio.IsChecked)
 }
 $updatePermissionTestAvailability = {
-    Update-DialogCompatibilityOptions -IsAzure ([bool]$AzurePlatformRadio.IsChecked) -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -TestBtn $TestBtn
+    Update-DialogCompatibilityOptions -IsAzure ([bool]$AzurePlatformRadio.IsChecked) -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -TestBtn $TestBtn -IsAws ([bool]$AwsPlatformRadio.IsChecked)
 }
 $SkipAzureAdminChecks.Add_Checked($updatePermissionTestAvailability)
 $SkipAzureAdminChecks.Add_Unchecked($updatePermissionTestAvailability)
@@ -4796,6 +5375,8 @@ if ($Platform -eq 'AzureSQLDatabase') { $AzurePlatformRadio.IsChecked = $true }
 elseif ($AwsRdsCompat) { $AwsPlatformRadio.IsChecked = $true }
 & $updatePlatformControls
 
+Set-SqlSafeNoteInputLimit -TextBox $ReportNoteInput
+Initialize-SqlSafeDialogOptions -Controls @{ReportNoteInput=$ReportNoteInput;CreateIndividualDBLevelReportsCheck=$CreateIndividualDBLevelReportsCheck;AuthDropdown=$AuthDropdown;EncryptOption=$EncryptOption;TrustCert=$TrustCert;UsernameInput=$UsernameInput;PasswordInput=$PasswordInput} -Options @{ReportNote=$ReportNote;CreateIndividualDBLevelReports=[bool]$CreateIndividualDBLevelReports;Auth=$Auth;Encrypt=$Encrypt;TrustServerCert=[bool]$TrustServerCert;SqlUser=$SqlUser;SqlPass=$SqlPass}
 # --- Keyboard polish / initial focus ---
 $Window.Add_ContentRendered({
     $this.Activate()
@@ -4805,7 +5386,7 @@ $Window.Add_ContentRendered({
 
 # --- Button actions ---
 $ConnectBtn.Add_Click({
-    $dialogInput = Get-DialogInput -AzurePlatformRadio $AzurePlatformRadio -AwsPlatformRadio $AwsPlatformRadio -ServerInput $ServerInput -AuthDropdown $AuthDropdown -UsernameInput $UsernameInput -PasswordInput $PasswordInput -EncryptOption $EncryptOption -TrustCert $TrustCert -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -CreateIndividualDBLevelReportsCheck $CreateIndividualDBLevelReportsCheck
+    $dialogInput = Get-DialogInput -AzurePlatformRadio $AzurePlatformRadio -AwsPlatformRadio $AwsPlatformRadio -ServerInput $ServerInput -AuthDropdown $AuthDropdown -UsernameInput $UsernameInput -PasswordInput $PasswordInput -EncryptOption $EncryptOption -TrustCert $TrustCert -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -CreateIndividualDBLevelReportsCheck $CreateIndividualDBLevelReportsCheck -ReportNoteInput $ReportNoteInput
     $validationMessage = Test-DialogInput -InputObject $dialogInput -ForConnect
 
     if ($validationMessage) {
@@ -4833,6 +5414,7 @@ $ConnectBtn.Add_Click({
         $ConnectBtn.IsEnabled = $true
     }
 
+    $script:ReportNoteContext=New-SqlSafeReportNoteContext -Note $dialogInput.ReportNote
     $script:Platform      = $dialogInput.Platform
     $script:SqlServer     = $dialogInput.SqlServer
     $script:AuthMethod    = $dialogInput.AuthMethod
@@ -4850,7 +5432,7 @@ $ConnectBtn.Add_Click({
 })
 
 $TestBtn.Add_Click({
-    $dialogInput = Get-DialogInput -AzurePlatformRadio $AzurePlatformRadio -AwsPlatformRadio $AwsPlatformRadio -ServerInput $ServerInput -AuthDropdown $AuthDropdown -UsernameInput $UsernameInput -PasswordInput $PasswordInput -EncryptOption $EncryptOption -TrustCert $TrustCert -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -CreateIndividualDBLevelReportsCheck $CreateIndividualDBLevelReportsCheck
+    $dialogInput = Get-DialogInput -AzurePlatformRadio $AzurePlatformRadio -AwsPlatformRadio $AwsPlatformRadio -ServerInput $ServerInput -AuthDropdown $AuthDropdown -UsernameInput $UsernameInput -PasswordInput $PasswordInput -EncryptOption $EncryptOption -TrustCert $TrustCert -SkipSecurityAdminChecks $SkipSecurityAdminChecks -SkipAzureAdminChecks $SkipAzureAdminChecks -CreateIndividualDBLevelReportsCheck $CreateIndividualDBLevelReportsCheck -ReportNoteInput $ReportNoteInput
     $validationMessage = Test-DialogInput -InputObject $dialogInput -ForConnect
 
     if ($validationMessage) {
@@ -4872,6 +5454,7 @@ $TestBtn.Add_Click({
 
         $permissionResult = Invoke-SqlPermissionCheck -InputObject $dialogInput
         $permissionMessage = Format-SqlPermissionCheckMessage -PermissionResult $permissionResult
+        Write-Log ('Permission test: '+($permissionMessage -replace '\r?\n',' '))
 
         $message = @(
             'Connection succeeded.',
@@ -4971,6 +5554,9 @@ if ($AwsRdsCompat) {
     $ActiveSkipChecks = @(Resolve-SkipChecks -RequestedSkipChecks @($ActiveSkipChecks + '046'))
 }
 
+$mainReportPath=Get-SqlSafeMainReportPath -Server $SqlServer -Platform $Platform -Folder $ResultsFolder -Timestamp $script:ReportTimestamp
+Set-SqlSafeLogReportPath $mainReportPath
+
 Write-Log "--- Phase: Connecting to database platform ---"
 Write-LogValue 'Platform'          $Platform
 Write-LogValue 'Target SQL Server' $SqlServer
@@ -5004,7 +5590,7 @@ if ($Platform -eq 'AzureSQLDatabase') {
 
         $azureStartStage = 'Community Edition outcome evaluation and report generation'
         $checkNames=@{};foreach($id in $AllowedCheckIds){if($RecommendationLookup.ContainsKey([string]$id)){$checkNames[[string]$id]=[string]$RecommendationLookup[[string]$id].CheckName}}
-        $reports=New-AzureSqlCommunityReport -Result $checkResult -CheckCatalog $Catalog -CheckNames $checkNames -RecommendationLookup $RecommendationLookup -ResultsFolder $ResultsFolder -CreateIndividualReports:$CreateIndividualReports
+        $reports=New-AzureSqlCommunityReport -Result $checkResult -CheckCatalog $Catalog -CheckNames $checkNames -RecommendationLookup $RecommendationLookup -ResultsFolder $ResultsFolder -Timestamp $script:ReportTimestamp -CreateIndividualReports:$CreateIndividualReports
         $databaseLines=@(foreach($run in $checkResult.DatabaseRuns){
             $failed=@($run.Checks | Where-Object Status -in @('Connection Failed','Execution Failed') | Select-Object -First 1)
             if($failed.Count -gt 0){'{0}: {1}' -f $(if($run.Database){$run.Database}else{'Inventory'}),$failed[0].Explanation}
@@ -5027,14 +5613,15 @@ if ($Platform -eq 'AzureSQLDatabase') {
             $(if($reports.ReportPath){'Report: {0}' -f $reports.ReportPath})
         ) -join [Environment]::NewLine
         Write-Log $azureSummary -AlwaysShow
+        foreach($failureDetail in $databaseLines){$script:RunState.SqlFailures.Add([pscustomobject]@{Message=$failureDetail})}
         if (-not $reports.Published) {
             Show-UiMessage -Message $azureSummary -Title 'Azure SQL Assessment Incomplete' -Kind Warning
-            Set-SqlSafeExitCode 3
-            Write-AbortEntry
+            if(-not $script:RunState.SqlFailures.Count -and -not $script:RunState.PublicationFailures.Count){$script:RunState.SqlFailures.Add('No usable Azure evidence was collected.')}
+            Complete-SqlSafeRun $script:RunState
             return
         }
         if (-not $NoAutoOpenReport) { try { Invoke-Item -LiteralPath $reports.ReportPath } catch { Write-Log 'Azure report was written but could not be opened automatically.' -AlwaysShow } }
-        Set-SqlSafeExitCode 0
+        Complete-SqlSafeRun $script:RunState
         return
     }
     catch {
@@ -5048,7 +5635,8 @@ if ($Platform -eq 'AzureSQLDatabase') {
         }
         Show-UiMessage -Message ($failureLines -join [Environment]::NewLine) -Title 'Azure SQL Assessment Failed' -Kind Error
         Write-Log ($failureLines -join ' ') -AlwaysShow
-        Set-SqlSafeExitCode 2
+        $script:RunState.SqlFailures.Add([pscustomobject]@{Message=($failureLines -join ' ')})
+        Complete-SqlSafeRun $script:RunState
         Write-AbortEntry
         return
     }
@@ -5056,12 +5644,11 @@ if ($Platform -eq 'AzureSQLDatabase') {
 
 $SqlServerDisplay = Format-ServerName $SqlServer
 
-$TimeStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+$TimeStamp = $script:ReportTimestamp
 $ReportDateDisplay = Get-Date -Format 'yyyy-MM-dd HH:mm'
 $ScopeDisplay = [string]$SqlServerDisplay
-$ReportServerName = ($SqlServerDisplay -replace '\\', '$')
-$ReportServerName = ($ReportServerName -replace '[<>:"/\|?*,]', '_')
-$DetailsPath    = Join-Path $ResultsFolder ("{0}_SQL_Security_Assessment_CommunityEdition_{1}.html" -f $ReportServerName, $TimeStamp)
+$ReportServerName = ConvertTo-SqlSafeServerFilePart -Server $SqlServer
+$DetailsPath = $mainReportPath
 
 
 
@@ -5070,16 +5657,17 @@ $DetailsPath    = Join-Path $ResultsFolder ("{0}_SQL_Security_Assessment_Communi
 $SqlText = Remove-SkippedAssessmentSqlBatches -SqlText $EmbeddedAssessmentSql -SkipCheckIds $ActiveSkipChecks
 
 if ($AwsRdsCompat) {
-    $SqlText = $SqlText.Replace(
-        'DECLARE @SqlSafeExcludeModelDatabase bit = 0;',
-        'DECLARE @SqlSafeExcludeModelDatabase bit = 1;'
-    )
+
+    $SqlText=$SqlText.Replace('AND databases.state_desc = N''ONLINE''','AND databases.state_desc = N''ONLINE'' AND databases.name <> N''rdsadmin''')
+    $SqlText=$SqlText.Replace('AND d.state=0;', 'AND d.state=0 AND d.name <> N''rdsadmin'';')
+    $SqlText=$SqlText.Replace('state_desc AS DatabaseState FROM sys.databases;', 'state_desc AS DatabaseState FROM sys.databases WHERE name <> N''rdsadmin'';')
     $SqlText = $SqlText.Replace(
         'DECLARE @SqlSafeAwsRdsCompat bit = 0;',
         'DECLARE @SqlSafeAwsRdsCompat bit = 1;'
     )
 }
 
+$script:SqlSafeStage='Collection'
 # --- RUN SQL ---
 Write-Log '--- Phase: SQL checks execution ---'
 try {
@@ -5089,7 +5677,8 @@ catch {
     $msg    = "Failed to execute embedded SQL against server '{0}': {1}" -f $SqlServer, $_.Exception.Message
     $msgLog = $msg -replace "(?i)(Login failed for user\s+)'[^']*'", '$1[REDACTED]'
     Write-Log $msg -AlwaysShow -FileMessage $msgLog
-    Set-SqlSafeExitCode 3
+    $script:RunState.SqlFailures.Add([pscustomobject]@{Database=$Database;Message=$msgLog})
+    Complete-SqlSafeRun $script:RunState
     Write-AbortEntry
     return
 }
@@ -5101,7 +5690,7 @@ if ($null -eq $Data) {
 $AllRows = @($Data)
 Write-Log "SQL execution complete - $($AllRows.Count) total rows returned"
 
-$check010ServiceLoginExclusions = @(Get-SqlServiceLoginExclusions -SqlInstance $SqlServer)
+$check010ServiceLoginExclusions = @(Get-SqlServiceLoginExclusions -SqlInstance $SqlServer -ServiceAccounts $script:LastServiceAccounts)
 if ($check010ServiceLoginExclusions.Count -gt 0) {
     $check010ExclusionLookup = @{}
     foreach ($loginName in $check010ServiceLoginExclusions) {
@@ -5110,7 +5699,7 @@ if ($check010ServiceLoginExclusions.Count -gt 0) {
         }
     }
 
-    $rowCountBeforeServiceExclusions = $AllRows.Count
+
     $AllRows = @(
         $AllRows | Where-Object {
             $checkId = Get-RowCheckId $_
@@ -5122,10 +5711,7 @@ if ($check010ServiceLoginExclusions.Count -gt 0) {
         }
     )
 
-    $excludedServiceLoginRowCount = $rowCountBeforeServiceExclusions - $AllRows.Count
-    if ($excludedServiceLoginRowCount -gt 0) {
-        Write-Log ("Check 010 service-login exclusions removed {0} row(s): {1}" -f $excludedServiceLoginRowCount, ($check010ServiceLoginExclusions -join ', '))
-    }
+
 }
 
 $check026PermissionExclusions = @(Get-Check026PermissionExclusions)
@@ -5148,7 +5734,7 @@ if ($check026PermissionExclusions.Count -gt 0) {
         }
     }
 
-    $rowCountBeforeCheck026Exclusions = $AllRows.Count
+
     $AllRows = @(
         $AllRows | Where-Object {
             $checkId = Get-RowCheckId $_
@@ -5167,11 +5753,7 @@ if ($check026PermissionExclusions.Count -gt 0) {
         }
     )
 
-    $excludedCheck026RowCount = $rowCountBeforeCheck026Exclusions - $AllRows.Count
-    if ($excludedCheck026RowCount -gt 0) {
-        $excludedCheck026Labels = @($check026PermissionExclusions | ForEach-Object { "{0} / {1}" -f $_.LoginName, $_.PermissionName })
-        Write-Log ("Check 026 permission exclusions removed {0} row(s): {1}" -f $excludedCheck026RowCount, ($excludedCheck026Labels -join ', '))
-    }
+
 }
 if ($AwsRdsCompat) {
     $rowCountBeforeCheck028Exclusions = $AllRows.Count
@@ -5191,6 +5773,7 @@ if ($AwsRdsCompat) {
     }
 }
 $RowsWithoutCheckId = @($AllRows | Where-Object { [string]::IsNullOrWhiteSpace((Get-RowCheckId $_)) })
+$AssessmentEvidenceRows = @($RowsWithoutCheckId | Where-Object { $_.PSObject.Properties['Evidence Check ID'] })
 $RowsWithCheckId = @($AllRows | Where-Object { $id = Get-RowCheckId $_; -not [string]::IsNullOrWhiteSpace($id) -and $AllowedCheckIdLookup.ContainsKey($id) })
 
 $CatalogLookup = @{}
@@ -5205,7 +5788,7 @@ foreach ($catalogRow in $Catalog) {
 Write-Log '--- Phase: Check outcome evaluation ---'
 
 try {
-    Write-Log "Rows with Check ID : $($RowsWithCheckId.Count)  |  Rows without Check ID: $($RowsWithoutCheckId.Count)"
+    Write-Log ("Returned rows: {0} check-result rows; {1} coverage-evidence rows; {2} other metadata rows. These are row counts, not check counts." -f $RowsWithCheckId.Count,$AssessmentEvidenceRows.Count,($RowsWithoutCheckId.Count-$AssessmentEvidenceRows.Count))
 
     $SqlServerMajorVersion = Get-SqlServerMajorVersionFromRows -Rows $RowsWithCheckId
     if ($null -ne $SqlServerMajorVersion) {
@@ -5284,15 +5867,40 @@ try {
         }
         else {
             $outcome = Get-CheckOutcome -CheckId $checkId -Rows $rows -RecommendationLookup $RecommendationLookup
+            $evidenceIssue = Get-CheckEvidenceIssue -CheckId $checkId -Rows $rows
+            if ($evidenceIssue) {
+                if($rows.Count){foreach($row in $rows){$row | Add-Member NoteProperty EvidenceQualification $evidenceIssue -Force}}else{$rows = @([pscustomobject]@{Result=$evidenceIssue})}
+                $script:RunState.CoverageGaps.Add([pscustomobject]@{CheckId=$checkId;Reason=$evidenceIssue})
+            }
+            if ($checkId -in @('072','078','155','113','129','130') -and $rows.Count -eq 0 -and
+                @($AssessmentEvidenceRows | Where-Object { (Normalize-CheckId $_.'Evidence Check ID') -eq $checkId }).Count -eq 0) {
+                $outcome = 'INFO'
+                $rows = @([pscustomobject]@{Result='Not assessed. No eligible database was assessed by this check.'})
+            }
         }
 
+        $coverage=Get-SqlSafeCollectionCoverage -CheckId $checkId -EvidenceRows $AssessmentEvidenceRows
+        $coverageMessage=''
+        if(-not $isSkipped -and $coverage.HasEvidence -and -not $coverage.Complete){
+            $coverageMessage='Incomplete coverage. '+$coverage.Explanation
+            if($outcome -eq 'PASS'){$outcome='INFO'}
+            if($rows.Count -eq 0){$rows=@([pscustomobject]@{Result=($(if($checkId -in @('072','078')){'Not evaluated. '}else{'Not assessed. '})+$coverage.Explanation)})}
+        }
+        $notAssessed=(-not $isSkipped -and $outcome -eq 'INFO' -and (
+            ($coverage.HasEvidence -and -not $coverage.Complete) -or
+            @($rows|Where-Object {($_.PSObject.Properties['Result'] -and [string]$_.Result -match '^(Not assessed|Not evaluated)') -or ($_.PSObject.Properties['EvidenceQualification'] -and [string]$_.EvidenceQualification -match '^Not assessed')}).Count -gt 0))
+        $displayStatus=if($isSkipped){'Skipped'}elseif($notAssessed){'Not assessed'}elseif($coverage.HasEvidence -and -not $coverage.Complete){'Partially assessed'}else{'Assessed'}
         $ProcessedData += [PSCustomObject]@{
+            DisplayStatus = $displayStatus
+            IsNotAssessed = $notAssessed
             CheckId   = $checkId
             CheckName = $checkName
             Outcome   = $outcome
             Section   = $section
             SectionID = $sectionId
             Rows      = $rows
+            IsNotEvaluated = ($checkId -in @('072','078') -and $outcome -eq 'INFO' -and -not $coverage.Complete)
+            CoverageMessage = $coverageMessage
             IsSkipped = $isSkipped
             IsAwsManaged = ($IsAwsRdsInstance -and $AwsManagedCheckIdLookup.ContainsKey($checkId))
         }
@@ -5324,12 +5932,13 @@ catch {
     return
 }
 
+$script:SqlSafeStage='Publication'
 # --- SUMMARY COUNTS / DETAILS REPORT ---
 Write-Log '--- Phase: Report generation ---'
 # Core Security Controls counts only the checks that carry an assessed outcome; INFO items are
 # reported separately so the number agrees with the totals in the Outcome Distribution chart.
 $TotalChecks = @(Get-ActionableChecks -Items $ProcessedData).Count
-$InfoItemCount = @($ProcessedData | Where-Object { $_.Outcome -eq 'INFO' }).Count
+$InfoItemCount = @($ProcessedData | Where-Object { (Test-SqlSafeSummaryEligible $_) -and $_.Outcome -eq 'INFO' }).Count
 $Fails  = @($ProcessedData | Where-Object { $_.Outcome -eq 'FAIL' }).Count
 $Warns  = @($ProcessedData | Where-Object { $_.Outcome -eq 'WARNING' }).Count
 $Passes = @($ProcessedData | Where-Object { $_.Outcome -eq 'PASS' }).Count
@@ -5352,7 +5961,7 @@ $DetailSectionsGrouped = @(
 $CategorySummaryRows = @()
 foreach ($sectionGroup in $DetailSectionsGrouped) {
     $sectionName = [string]$sectionGroup.Name
-    $items = @($sectionGroup.Group)
+    $items = @($sectionGroup.Group | Where-Object {Test-SqlSafeSummaryEligible $_})
     $safeSectionName = [System.Net.WebUtility]::HtmlEncode($sectionName)
     $passCount = @($items | Where-Object { $_.Outcome -eq 'PASS' }).Count
     $observeCount = @($items | Where-Object { $_.Outcome -eq 'OBSERVE' }).Count
@@ -5363,6 +5972,8 @@ foreach ($sectionGroup in $DetailSectionsGrouped) {
     $totalCount = $items.Count
     $defaultCountClass = 'category-summary-count outcome-zero'
     $failCountClass = if ($failCount -gt 0) { 'category-summary-count status-FAIL' } else { 'category-summary-count outcome-zero' }
+    $warningCountClass = if ($warningCount -gt 0) { 'category-summary-count status-WARNING' } else { 'category-summary-count outcome-zero' }
+    $sectionAnchor = 'detail-section-' + [string]$sectionGroup.Group[0].SectionID
     $passDisplay = [string]$passCount
     $observeDisplay = [string]$observeCount
     $warningDisplay = [string]$warningCount
@@ -5374,16 +5985,17 @@ foreach ($sectionGroup in $DetailSectionsGrouped) {
         $warningDisplay = '-'
         $failDisplay = '-'
         $failCountClass = $defaultCountClass
+        $warningCountClass = $defaultCountClass
     }
 
     $CategorySummaryRows += @"
         <tr>
-            <td>$safeSectionName</td>
-            <td><span class='$defaultCountClass'>$infoCount</span></td>
-            <td><span class='$defaultCountClass'>$passDisplay</span></td>
-            <td><span class='$defaultCountClass'>$observeDisplay</span></td>
-            <td><span class='$defaultCountClass'>$warningDisplay</span></td>
+            <td><a class='category-link' href='#$sectionAnchor'>$safeSectionName</a></td>
             <td><span class='$failCountClass'>$failDisplay</span></td>
+            <td><span class='$warningCountClass'>$warningDisplay</span></td>
+            <td><span class='$defaultCountClass'>$observeDisplay</span></td>
+            <td><span class='$defaultCountClass'>$passDisplay</span></td>
+            <td><span class='$defaultCountClass'>$infoCount</span></td>
             <td><span class='$defaultCountClass indicator-count'>$totalCount</span></td>
         </tr>
 "@
@@ -5398,12 +6010,12 @@ $CategorySummaryHtml = @"
             <thead>
                 <tr>
                     <th>Category</th>
-                    <th>INFO</th>
-                    <th>PASS</th>
-                    <th>OBSERVE</th>
-                    <th>WARNING</th>
                     <th>FAIL</th>
-                    <th>Indicators</th>
+                    <th>WARNING</th>
+                    <th>OBSERVE</th>
+                    <th>PASS</th>
+                    <th>INFO</th>
+                    <th>Total</th>
                 </tr>
             </thead>
             <tbody>
@@ -5411,13 +6023,7 @@ $CategorySummaryBodyHtml
             </tbody>
         </table>
     </div>
-    <div class='outcome-definitions'>
-        <div class='outcome-definition'><span class='outcome-definition-label outcome-INFO'>INFO</span><span>Context only. Not a security finding.</span></div>
-        <div class='outcome-definition'><span class='outcome-definition-label outcome-PASS'>PASS</span><span>The assessed condition met the expected rule.</span></div>
-        <div class='outcome-definition'><span class='outcome-definition-label outcome-OBSERVE'>OBSERVE</span><span>Review or monitor. Impact depends on environment.</span></div>
-        <div class='outcome-definition'><span class='outcome-definition-label outcome-WARNING'>WARNING</span><span>Security-relevant finding. Review and likely remediate.</span></div>
-        <div class='outcome-definition'><span class='outcome-definition-label outcome-FAIL'>FAIL</span><span>Clear security risk. Prompt attention required.</span></div>
-    </div>
+$(Get-OutcomeLegendHtml)
 </section>
 "@
 
@@ -5428,7 +6034,7 @@ foreach ($sectionGroup in $DetailSectionsGrouped) {
     $sectionId = [string]$sectionGroup.Group[0].SectionID
     $safeSectionName = [System.Net.WebUtility]::HtmlEncode($sectionName)
     $safeSectionAnchor = 'detail-section-' + $sectionId
-    $DetailBlocks += "<h2 class='section-heading' id='$safeSectionAnchor'>$safeSectionName</h2>"
+    $DetailBlocks += "<h2 class='section-heading' id='$safeSectionAnchor'><span>$safeSectionName</span><a class='back-to-top' href='#top'>Back to top &#8593;</a></h2>"
 
     foreach ($item in $sectionGroup.Group) {
         if($item.IsSkipped){
@@ -5442,13 +6048,14 @@ foreach ($sectionGroup in $DetailSectionsGrouped) {
             $managedLabelHtml = '<span class="managed-label managed-label-aws"><span class="managed-label-dot"></span>AWS managed</span>'
         }
         $outcome = [string]$item.Outcome
-        $outcomeBadge = Get-OutcomeBadgeHtml -Outcome $outcome
-        $detailTable = Convert-DataRowsToHtmlTable -Rows $item.Rows
+        $outcomeBadge = Get-OutcomeBadgeHtml -Outcome $outcome -DisplayLabel $(if(-not (Test-SqlSafeSummaryEligible $item)){'Not assessed'}else{$outcome})
+        $detailTable = Convert-DataRowsToHtmlTable -Rows $item.Rows -CheckId $item.CheckId
+        if($item.PSObject.Properties['CoverageMessage'] -and $item.CoverageMessage){$detailTable="<p class='coverage-gap'>$(ConvertTo-SqlSafeHtmlText $item.CoverageMessage)</p>"+$detailTable}
         $recommendationPanel = Get-RecommendationPanelHtml -Outcome $outcome -CheckId $item.CheckId -RecommendationLookup $RecommendationLookup -DetailRowCount @($item.Rows).Count -Rows @($item.Rows)
 
         if ($outcome -eq 'PASS') {
             $DetailBlocks += @"
-<section class='detail-section detail-section-static' data-check-id='$safeCheckId' data-outcome='$outcome'>
+<section class='detail-section detail-section-static' data-check-id='$safeCheckId' data-outcome='$outcome' data-summary-eligible='$((Test-SqlSafeSummaryEligible $item).ToString().ToLowerInvariant())'>
     <table class='compact-summary-table'>
         <tr>
             <td class='summary-check-id'>($safeCheckId)</td>
@@ -5462,7 +6069,7 @@ foreach ($sectionGroup in $DetailSectionsGrouped) {
         }
 
         $DetailBlocks += @"
-<section class='detail-section' data-check-id='$safeCheckId' data-outcome='$outcome'>
+<section class='detail-section' data-check-id='$safeCheckId' data-outcome='$outcome' data-summary-eligible='$((Test-SqlSafeSummaryEligible $item).ToString().ToLowerInvariant())'>
     <table class='compact-summary-table'>
         <tr>
             <td class='summary-check-id'>($safeCheckId)</td>
@@ -5479,62 +6086,10 @@ foreach ($sectionGroup in $DetailSectionsGrouped) {
     }
 }
 
-# The server-level report gets the full Outcome Distribution chart; the per-database reports cover
-# only a handful of checks, so they get compact outcome tiles instead. Both are populated by the
-# same client-side updateVisuals().
-$FullOutcomeChartHtml = @'
-<div class="visuals-panel">
-    <div class="visuals-title">Outcome Distribution</div>
-    <div class="chart-row">
-        <div class="chart-bars">
-            <div class="chart-bar-wrap">
-                <div class="chart-track">
-                    <div class="chart-bar outcome-PASS" id="bar-pass" style="height:0%;">
-                        <div class="chart-bar-pct-inside" id="bar-pass-pct">0%</div>
-                    </div>
-                </div>
-                <div class="chart-label">PASS (<span id="bar-pass-value">0</span>)</div>
-            </div>
-            <div class="chart-bar-wrap">
-                <div class="chart-track">
-                    <div class="chart-bar outcome-OBSERVE" id="bar-observe" style="height:0%;">
-                        <div class="chart-bar-pct-inside" id="bar-observe-pct">0%</div>
-                    </div>
-                </div>
-                <div class="chart-label">OBSERVE (<span id="bar-observe-value">0</span>)</div>
-            </div>
-            <div class="chart-bar-wrap">
-                <div class="chart-track">
-                    <div class="chart-bar outcome-WARNING" id="bar-warning" style="height:0%;">
-                        <div class="chart-bar-pct-inside dark-text" id="bar-warning-pct">0%</div>
-                    </div>
-                </div>
-                <div class="chart-label">WARNING (<span id="bar-warning-value">0</span>)</div>
-            </div>
-            <div class="chart-bar-wrap">
-                <div class="chart-track">
-                    <div class="chart-bar outcome-FAIL" id="bar-fail" style="height:0%;">
-                        <div class="chart-bar-pct-inside" id="bar-fail-pct">0%</div>
-                    </div>
-                </div>
-                <div class="chart-label">FAIL (<span id="bar-fail-value">0</span>)</div>
-            </div>
-        </div>
-    </div>
-</div>
-'@
+# All report types share one Outcome Summary panel; it is populated client-side by updateVisuals().
+$FullOutcomeChartHtml = Get-OutcomeSummaryPanelHtml
 
-$CompactOutcomeTilesHtml = @'
-<div class="visuals-panel visuals-panel-compact">
-    <div class="visuals-title">Outcome Summary</div>
-    <div class="outcome-tiles">
-        <div class="outcome-tile outcome-tile-PASS"><span class="outcome-tile-label">PASS</span><span class="outcome-tile-value" id="tile-pass-value">0</span></div>
-        <div class="outcome-tile outcome-tile-OBSERVE"><span class="outcome-tile-label">OBSERVE</span><span class="outcome-tile-value" id="tile-observe-value">0</span></div>
-        <div class="outcome-tile outcome-tile-WARNING"><span class="outcome-tile-label">WARNING</span><span class="outcome-tile-value" id="tile-warning-value">0</span></div>
-        <div class="outcome-tile outcome-tile-FAIL"><span class="outcome-tile-label">FAIL</span><span class="outcome-tile-value" id="tile-fail-value">0</span></div>
-    </div>
-</div>
-'@
+$CompactOutcomeTilesHtml = $FullOutcomeChartHtml
 
 # The individual database-level reports are written after the server-level report, but their
 # target folder is resolved up front so the server-level report can link to it.
@@ -5542,22 +6097,12 @@ $databaseNames = @()
 $databaseReportsFolder = $ResultsFolder
 $DatabaseReportsNoticeHtml = ''
 if ($CreateIndividualReports) {
-    $databaseNames = @(
-        foreach ($item in $ProcessedData) {
-            foreach ($row in @($item.Rows)) {
-                $rowDatabaseName = Get-RowDatabaseName -Row $row
-                if (-not [string]::IsNullOrWhiteSpace($rowDatabaseName)) {
-                    $rowDatabaseName
-                }
-            }
-        }
-    )
-    $databaseNames = @($databaseNames | Sort-Object -Unique)
+    $databaseNames = @(Get-DatabaseReportNames -Items $ProcessedData)
 
     if ($databaseNames.Count -gt 0) {
         # Place all per-database reports in a dedicated sub-folder next to the main report,
         # named "<ServerName>__<Datestamp_Timestamp>__DatabaseLevelReports".
-        $databaseReportsFolderName = "{0}__{1}__DatabaseLevelReports" -f $ReportServerName, $TimeStamp
+        $databaseReportsFolderName = "Databases_{0}" -f $TimeStamp
         $databaseReportsFolder = Join-Path $ResultsFolder $databaseReportsFolderName
         if (-not (Test-Path -LiteralPath $databaseReportsFolder)) {
             New-Item -ItemType Directory -Path $databaseReportsFolder -Force | Out-Null
@@ -5592,16 +6137,23 @@ $DetailsHtml = $DetailsHtml.Replace('<!--DETAIL_BODY-->', $DetailsBodyHtml)
 $DetailsHtml = $DetailsHtml.Replace('{RELEASE_VERSION}', [string]$ReleaseVersion)
 $DetailsHtml = $DetailsHtml.Replace('<!--VISUALS_PANEL-->', $FullOutcomeChartHtml)
 $DetailsHtml = $DetailsHtml.Replace('{CHECK_COUNT}', [string]$TotalChecks)
-$DetailsHtml = $DetailsHtml.Replace('<!--INFO_ITEMS-->', ("<div class='meta-title meta-title-sub'>Informational Items</div><div class='meta-value'>{0}</div>" -f $InfoItemCount))
+$DetailsHtml = $DetailsHtml.Replace('<!--INFO_ITEMS-->', ("Informational items: {0} &middot; " -f $InfoItemCount))
 $DetailsHtml = $DetailsHtml.Replace('{SECTION_COUNT}', [string]$DetailSectionCount)
 $DetailsHtml = $DetailsHtml.Replace('{REPORT_DATE}', [string]$ReportDateDisplay)
-$DetailsHtml = $DetailsHtml.Replace('{TARGET_SERVER}', [string]$ScopeDisplay)
+$DetailsHtml = $DetailsHtml.Replace('{TARGET_SERVER}', (ConvertTo-SqlSafeHtmlText $ScopeDisplay))
 $DetailsHtml = $DetailsHtml.Replace('<!--DATABASE_META_BOX-->', '')
 $DetailsHtml = $DetailsHtml.Replace('<!--SCOPE_SUFFIX-->', '')
+$DetailsHtml = $DetailsHtml.Replace('<!--SCOPE_PANEL-->', (Get-SqlSafeScopePanelHtml -Platform $(if ($script:AwsRdsCompat) { 'AwsRds' } else { 'SQLServer' })))
 $utf8WithBom = New-Object System.Text.UTF8Encoding($true)
 Write-Log "Writing HTML report to: $DetailsPath"
-[System.IO.File]::WriteAllText($DetailsPath, $DetailsHtml, $utf8WithBom)
-Write-Log "Report written successfully ($([Math]::Round((Get-Item $DetailsPath).Length / 1KB, 1)) KB)"
+if($RowsWithCheckId.Count -eq 0 -and $AssessmentEvidenceRows.Count -eq 0 -and $ActiveSkipChecks.Count -eq 0){
+    $DetailsPath=[IO.Path]::ChangeExtension($DetailsPath,'diagnostics.json')
+    $DetailsHtml=([pscustomobject]@{Message='No check supplied usable security evidence. No security report was generated.';Coverage=$AssessmentEvidenceRows;SqlFailures=[object[]]$script:RunState.SqlFailures.ToArray()}|ConvertTo-Json -Depth 12)
+    $CreateIndividualReports=$false
+}
+$DetailsHtml=Add-SqlSafeReportNote -Html $DetailsHtml -Context $script:ReportNoteContext
+$mainReportPublished=Publish-SqlSafeHtml -Path $DetailsPath -Html $DetailsHtml -State $script:RunState
+if($mainReportPublished){Write-Log 'Report written successfully.'}
 
 if ($CreateIndividualReports) {
     Write-Log '--- Phase: Individual database report generation ---'
@@ -5611,22 +6163,18 @@ if ($CreateIndividualReports) {
     $DatabaseReportSections = @('Database Configuration Security', 'Database User Accounts')
 
     foreach ($databaseName in $databaseNames) {
-        # Every database-scope check is always represented for every database. When a
-        # check returned no rows for this database it means there is nothing to report,
-        # which is a PASS; checks that returned rows keep their assessed outcome.
+        # An empty finding set is a PASS only when collection evidence confirms
+        # that this database was actually assessed by the content query.
         $databaseProcessedData = @(
             foreach ($item in $ProcessedData) {
                 if ($DatabaseReportSections -notcontains [string]$item.Section -and [string]$item.CheckId -ne '129') { continue }
 
-                $matchingRows = @(
-                    foreach ($row in @($item.Rows)) {
-                        if ((Get-RowDatabaseName -Row $row) -eq $databaseName) {
-                            $row
-                        }
-                    }
-                )
+                $matchingRows = @(Select-DatabaseReportRows -Rows @($item.Rows) -DatabaseName $databaseName)
 
-                $databaseOutcome = if ($item.IsSkipped) { 'INFO' } elseif ($matchingRows.Count -gt 0) { [string]$item.Outcome } else { 'PASS' }
+                $databaseResult = Get-DatabaseCheckResult -CheckId $item.CheckId -DatabaseName $databaseName -Rows $matchingRows -EvidenceRows $AssessmentEvidenceRows -IsSkipped ([bool]$item.IsSkipped) -RecommendationLookup $RecommendationLookup
+                if($databaseResult.PSObject.Properties['IsExcluded'] -and $databaseResult.IsExcluded){continue}
+                $databaseOutcome = [string]$databaseResult.Outcome
+                $matchingRows = @($databaseResult.Rows)
 
                 [pscustomobject]@{
                     CheckId      = $item.CheckId
@@ -5635,8 +6183,11 @@ if ($CreateIndividualReports) {
                     Section      = $item.Section
                     SectionID    = $item.SectionID
                     Rows         = $matchingRows
-                    IsSkipped    = $item.IsSkipped
+                    IsNotEvaluated = ($item.CheckId -in @('072','078') -and $databaseResult.DisplayStatus -eq 'Not evaluated')
+                    CoverageMessage = $databaseResult.CoverageMessage
+            IsSkipped    = $item.IsSkipped
                     IsAwsManaged = $item.IsAwsManaged
+                    DisplayStatus = $databaseResult.DisplayStatus
                 }
             }
         )
@@ -5658,7 +6209,7 @@ if ($CreateIndividualReports) {
             $sectionId = [string]$sectionGroup.Group[0].SectionID
             $safeSectionName = [System.Net.WebUtility]::HtmlEncode($sectionName)
             $safeSectionAnchor = 'detail-section-' + $sectionId
-            $databaseDetailBlocks += "<h2 class='section-heading' id='$safeSectionAnchor'>$safeSectionName</h2>"
+            $databaseDetailBlocks += "<h2 class='section-heading' id='$safeSectionAnchor'><span>$safeSectionName</span><a class='back-to-top' href='#top'>Back to top &#8593;</a></h2>"
 
             foreach ($item in $sectionGroup.Group) {
                 if($item.IsSkipped){
@@ -5672,13 +6223,14 @@ if ($CreateIndividualReports) {
                     $managedLabelHtml = '<span class="managed-label managed-label-aws"><span class="managed-label-dot"></span>AWS managed</span>'
                 }
                 $outcome = [string]$item.Outcome
-                $outcomeBadge = Get-OutcomeBadgeHtml -Outcome $outcome
-                $detailTable = Convert-DataRowsToHtmlTable -Rows $item.Rows
+                $outcomeBadge = Get-OutcomeBadgeHtml -Outcome $outcome -DisplayLabel $(if(-not (Test-SqlSafeSummaryEligible $item)){'Not assessed'}else{$outcome})
+                $detailTable = Convert-DataRowsToHtmlTable -Rows $item.Rows -CheckId $item.CheckId
+        if($item.PSObject.Properties['CoverageMessage'] -and $item.CoverageMessage){$detailTable="<p class='coverage-gap'>$(ConvertTo-SqlSafeHtmlText $item.CoverageMessage)</p>"+$detailTable}
                 $recommendationPanel = Get-RecommendationPanelHtml -Outcome $outcome -CheckId $item.CheckId -RecommendationLookup $RecommendationLookup -DetailRowCount @($item.Rows).Count -Rows @($item.Rows)
 
                 if ($outcome -eq 'PASS') {
                     $databaseDetailBlocks += @"
-<section class='detail-section detail-section-static' data-check-id='$safeCheckId' data-outcome='$outcome'>
+<section class='detail-section detail-section-static' data-check-id='$safeCheckId' data-outcome='$outcome' data-summary-eligible='$((Test-SqlSafeSummaryEligible $item).ToString().ToLowerInvariant())'>
     <table class='compact-summary-table'>
         <tr>
             <td class='summary-check-id'>($safeCheckId)</td>
@@ -5692,7 +6244,7 @@ if ($CreateIndividualReports) {
                 }
 
                 $databaseDetailBlocks += @"
-<section class='detail-section' data-check-id='$safeCheckId' data-outcome='$outcome'>
+<section class='detail-section' data-check-id='$safeCheckId' data-outcome='$outcome' data-summary-eligible='$((Test-SqlSafeSummaryEligible $item).ToString().ToLowerInvariant())'>
     <table class='compact-summary-table'>
         <tr>
             <td class='summary-check-id'>($safeCheckId)</td>
@@ -5709,8 +6261,7 @@ if ($CreateIndividualReports) {
             }
         }
 
-        $databaseReportName = ConvertTo-SafeReportFilePart -Value $databaseName
-        $databaseDetailsPath = Join-Path $databaseReportsFolder ("{0}_{1}_SQL_Security_Assessment_DBLevel_{2}.html" -f $ReportServerName, $databaseReportName, $TimeStamp)
+        $databaseDetailsPath = Get-SqlSafeMainReportPath -Server $SqlServer -Platform $Platform -Folder $databaseReportsFolder -Timestamp $TimeStamp -Database $databaseName
         $databaseMetaBoxHtml = "<div class='meta-box'><div class='meta-title'>Database</div><div class='meta-value'>{0}</div></div>" -f [System.Net.WebUtility]::HtmlEncode([string](Protect-HeaderValue $databaseName))
         $databaseDetailsHtml = $EmbeddedDetailsTemplateHtml.Replace('<!--DETAIL_HEADER-->', '')
         $databaseDetailsHtml = $databaseDetailsHtml.Replace('<!--DETAIL_NAVIGATION-->', '')
@@ -5723,18 +6274,20 @@ if ($CreateIndividualReports) {
         $databaseDetailsHtml = $databaseDetailsHtml.Replace('<!--INFO_ITEMS-->', '')
         $databaseDetailsHtml = $databaseDetailsHtml.Replace('{SECTION_COUNT}', [string]$databaseDetailSectionsGrouped.Count)
         $databaseDetailsHtml = $databaseDetailsHtml.Replace('{REPORT_DATE}', [string]$ReportDateDisplay)
-        $databaseDetailsHtml = $databaseDetailsHtml.Replace('{TARGET_SERVER}', [string]$ScopeDisplay)
+        $databaseDetailsHtml = $databaseDetailsHtml.Replace('{TARGET_SERVER}', (ConvertTo-SqlSafeHtmlText $ScopeDisplay))
         $databaseDetailsHtml = $databaseDetailsHtml.Replace('<!--DATABASE_META_BOX-->', $databaseMetaBoxHtml)
         $databaseDetailsHtml = $databaseDetailsHtml.Replace('<!--SCOPE_SUFFIX-->', ', individual database-level report')
+        $databaseDetailsHtml = $databaseDetailsHtml.Replace('<!--SCOPE_PANEL-->', (Get-SqlSafeScopePanelHtml -Platform $(if ($script:AwsRdsCompat) { 'AwsRds' } else { 'SQLServer' })))
 
-        [System.IO.File]::WriteAllText($databaseDetailsPath, $databaseDetailsHtml, $utf8WithBom)
-        Write-Log ("Database report written: {0}" -f $databaseDetailsPath)
+        $databaseDetailsHtml=Add-SqlSafeReportNote -Html $databaseDetailsHtml -Context $script:ReportNoteContext
+        $databasePublished=Publish-SqlSafeHtml -Path $databaseDetailsPath -Html $databaseDetailsHtml -State $script:RunState
+        if($databasePublished){Write-Log ("Database report written: {0}" -f $databaseDetailsPath)}
     }
 }
 
-Write-Log ("Success! Assessment report created at: {0}" -f $DetailsPath) -Color Green -AlwaysShow
+if($mainReportPublished){Write-Log ("Assessment output created at: {0}" -f $DetailsPath) -Color Green -AlwaysShow}
 
-if (-not $NoAutoOpenReport) {
+if ($mainReportPublished -and -not $NoAutoOpenReport) {
     Write-Log '--- Phase: Launching report ---'
     try {
         Start-Process -FilePath $DetailsPath -ErrorAction Stop
@@ -5754,6 +6307,18 @@ Write-LogValue 'Report file' $DetailsPath
 if ($script:WriteLogEnabled -and -not [string]::IsNullOrWhiteSpace($script:LogPath)) {
     Write-Log ("{0,-17}: {1}" -f 'Log file', $script:LogPath) -Color Cyan
 }
-Write-Log "Assessment completed successfully."
+Complete-SqlSafeRun $script:RunState
 Write-Log '=== Assessment complete ==='
 
+
+} catch {
+    if($script:SqlSafeStage -eq 'Startup'){
+        Write-Log ('Startup/configuration failure: '+$_.Exception.Message) -AlwaysShow
+        Set-SqlSafeExitCode 2
+    }else{
+        if($null -eq $script:RunState){$script:RunState=New-SqlSafeRunState}
+        if($script:SqlSafeStage -eq 'Publication'){$script:RunState.PublicationFailures.Add([pscustomobject]@{Message=$_.Exception.Message})}
+        else{$script:RunState.SqlFailures.Add([pscustomobject]@{Message=$_.Exception.Message})}
+        Complete-SqlSafeRun $script:RunState
+    }
+}

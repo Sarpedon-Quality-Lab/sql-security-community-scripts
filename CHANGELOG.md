@@ -1,4 +1,43 @@
-﻿# Get-SqlSafe Community Edition - Changelog
+# Get-SqlSafe Community Edition - Changelog
+
+## 2026.7
+
+Changes from 2026.6.
+
+### Highlights
+
+- **Two permission profiles replace the securityadmin setup.** On SQL Server, run a full assessment with sysadmin, or a limited profile with read grants only (`VIEW` permissions and, from SQL Server 2014 on, `CONNECT ANY DATABASE`). The limited profile skips checks `046`, `050`, `069` and `072`: select "Skip checks requiring sysadmin" in the dialog or use `-SkipChecks 046,050,069,072`. The 2026.6 setup with securityadmin membership is no longer used. Amazon RDS and Azure SQL Database keep their own permission rules.
+- **No PASS without evidence.** When a check cannot be evaluated (missing permissions, hidden metadata, too few connections), it is reported as Not assessed, never as PASS. Not assessed and Not checked entries are no longer counted in the totals, tiles or chart. A failing query no longer stops later checks, and findings collected before a failure stay in the report.
+- **New report summary.** An Outcome Summary with one tile per outcome, a stacked bar and a headline such as "14 of 25 core security controls need action" replaces the bar chart. Outcomes are ordered FAIL, WARNING, OBSERVE, PASS, INFO everywhere. Category names link to their sections, and a closing panel states the platform assessed and the number of controls covered. Printing and phone layouts are improved.
+- **Report note.** Add a note of up to 150 characters to a report, in the dialog or with `-ReportNote`. The Windows account that ran the assessment is recorded with it.
+- **Readable file names.** Reports are named `<server>[_DB_<database>]_Get-SqlSafe_<yyyyMMdd_HHmm>.html`, and the log uses the same name.
+
+### Check changes
+
+- `129` Orphaned database users and `130` db_owner role members now include online system databases on SQL Server and Amazon RDS. On Azure SQL Database, `130` also covers master.
+- `072` and `078` are renamed to User Database Owner sysadmin and User Database Owner Windows Account. They cover user databases only and resolve owner group membership more completely. Unresolved membership no longer results in PASS.
+- `059` SQL Server Audit minimal setup also considers whether the audit is running, its filters and its failure policy. Unknown coverage is shown separately from confirmed missing action groups.
+- `050` and `069` no longer assume the default when the registry cannot be read.
+- `003` needs at least 10 workload connections; smaller samples are Not assessed. `003` and `004` no longer count the assessment's own connection.
+
+### Azure SQL Database
+
+- New `-AzureUseDeviceAuthentication` (device code sign-in) and `-AzureTenantId`. Browser sign-in remains the default.
+- Console runs without a database scope assess master.
+- If the optional Azure module cannot load, the message shows the Microsoft module install commands.
+
+### Security and operations
+
+- `-WindowsCredential` no longer writes a temporary file and no longer uses an encoded command or the `Bypass` execution policy. The relaunch uses `-File` with `RemoteSigned` in a visible window.
+- Reports are written to a temporary file and verified before the run counts as successful. New exit codes: `4` report could not be written, `5` SQL failure and report failure.
+- Removed unused Azure report code from both files.
+
+### Upgrade notes
+
+- Replace `Get-SqlSafe.ps1` and, for Azure, `Get-SqlSafe.Azure.psm1` together, and start a fresh PowerShell process.
+- Remove securityadmin membership from a limited assessment login; use sysadmin or the limited grants in the README.
+- Counts differ from 2026.6 reports: Not assessed entries are no longer counted, and `129`/`130` now include system databases.
+- Automation that checks exit codes: `4` and `5` are new.
 
 ## 2026.6
 
@@ -25,13 +64,28 @@ Changes from 2026.5. Earlier public release history is preserved below.
 - Renamed 031 to Databases with cross database ownership setting active, placed it in Database Configuration Security, and revised its recommendation to review and remove database-level chaining unless explicitly required.
 - Renamed the authentication category to Identity and Authentication and grouped account dependencies/orphaned accounts under the updated category name, including 046 and 129.
 - Limited 015 individual-account findings to S/U/E principals on SQL Server/RDS and S/E on Azure.
-- For Check 004, when fewer than 10 eligible connections are observed, the check reports `WARNING` on SQL Server/RDS and `OBSERVE` on Azure SQL Database. The recommendation is to repeat the assessment during representative activity.
+- For Check 004, when one to nine eligible connections are observed, the check reports `WARNING` on SQL Server/RDS and `OBSERVE` on Azure SQL Database. An empty sample is Not assessed. The recommendation is to repeat the assessment during representative activity.
 - Added `DatabaseName` as the first results column for Check `113`, consistent with Check `130`.
 - Updated checklist references to The Database Application Vendor's SQL Server Security & High Availability Checklist to the new public Sarpedon Quality Lab hosted URL: https://sarpedonqualitylab.us/resources/database-application-vendor-sql-server-security-high-availability-checklist/.
 
 ### Report Presentation and Fixes
 
 - Fixed zero-count outcome bars: no colored fill or percentage label is visible, including when all outcomes are zero. Grey tracks and count labels remain.
+
+### Assessment Correctness Fixes
+
+- Check `059` now accepts an action group covered by any enabled audit and enabled specification. Disabled duplicates no longer cause a false failure; the 23-group baseline is unchanged.
+- `-SkipChecks` now removes dynamically constructed check batches and individual result blocks in the shared database-owner batch.
+- Azure checks `113` and `130` require confirmed database security metadata visibility. Insufficient, missing, or failed visibility probes produce Not assessed rather than a false PASS or an apparent empty role.
+- Database-content checks record successful collection separately from findings. Individual reports no longer assign PASS to databases excluded from those queries, including offline databases and secondary replicas.
+- Check `129` evaluates instance-authenticated SQL users and restores Windows user/group mapping checks in non-contained databases. Contained SQL users, users without logins, and Windows principals in contained databases are excluded. The recommendation explains Windows group-based access paths.
+- Check `155` compares the database `dbo` SID with the owner SID in `master` and reports unresolved or mismatched mappings.
+- Database replica selection uses metadata available in SQL Server 2012, removing the unguarded SQL Server 2014-only column reference.
+- Binary values, including Windows SIDs, retain every byte in HTML reports.
+- Check `003` requires a nonempty connection sample. Missing scalar evidence and unknown authentication-mode values are informational Not assessed results.
+- Checks `113`, `129`, and `130` pass database labels as Unicode parameters, preserving finding/evidence identity for non-ASCII and quoted database names.
+- Individual database reports keep exact, case-sensitive database identities and use filenames with a stable hash suffix so sanitized names and case variants do not overwrite each other.
+- Azure SQL connection, execution, and inventory failures return exit code `3` even when a partial report is successfully published.
 
 ### Packaging and Upgrade
 
