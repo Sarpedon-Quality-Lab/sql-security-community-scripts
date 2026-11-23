@@ -1,12 +1,18 @@
 # Sarpedon Community License
-**Version 1.0**
+**Version 1.1**
 **Copyright (c) 2026 Sarpedon Quality Lab LLC / Andreas Wolter**
 
 ## 1. Permission & Scope
 Permission is hereby granted, free of charge, to any person obtaining a copy of this 
 software (the "SQL Server Security Assessment - Community Edition"), to use the 
-software for internal business or personal purposes. This tool is designed to identify 
-High-Level Security Indicators and does not constitute a full security audit.
+software:
+* for internal business or personal purposes, and
+* on behalf of clients, for example as a consultant or service provider, provided 
+  that the software and its reports are not sold or offered as a standalone product 
+  or service and the conditions in sections 2 and 3 are met.
+
+This tool is designed to identify High-Level Security Indicators and does not 
+constitute a full security audit.
 
 ## 2. Attribution & Branding
 This software generates an Interactive HTML Report. Use and redistribution of this 
@@ -14,8 +20,8 @@ report are permitted provided that:
 * All original branding, logos, and author attributions (Andreas Wolter / Sarpedon 
   Quality Lab) remain visible and unmodified.
 * The "Community Edition" designation and version numbers remain intact.
-* The software and its output are not "white-labeled" or rebranded for commercial 
-  resale as a standalone service.
+* The software and its output are not "white-labeled" or rebranded, and are not 
+  sold or offered as a standalone product or service.
 
 ## 3. Modifications
 You may modify the script logic for internal organizational requirements. However, 
