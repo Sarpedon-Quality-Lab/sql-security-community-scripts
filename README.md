@@ -653,7 +653,7 @@ Prefer to work through it yourself first? Use the free [SQL Server Security and 
 
 Logic & Engine by Andreas Wolter, former Microsoft Senior Program Manager for SQL Server security (MCSM: Data Platform), Sarpedon Quality Lab.
 
-This project is distributed under the Sarpedon Community License. Use is permitted for internal business or personal purposes. Unmodified generated reports may be shared provided that all branding, attribution, Community Edition designation, and version information remain intact. Redistribution of modified scripts or reports is governed by the license terms.
+This project is distributed under the Sarpedon Community License. Use is permitted, free of charge, for internal business or personal purposes and on behalf of clients. Consultants and service providers may charge for their own analysis, advice or remediation work that uses the software. The software and its report may not be white-labeled, rebranded, or sold or offered on their own. Unmodified generated reports may be shared provided that all branding, attribution, Community Edition designation, and version information remain intact. Redistribution of modified scripts or reports is governed by the license terms.
 
 See [`LICENSE.md`](LICENSE.md) for the full license text. Use the tool only on systems where you have authorization to run security assessment tooling.
 
